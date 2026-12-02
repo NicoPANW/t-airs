@@ -1,0 +1,40 @@
+# t-airs/.github/workflows/release.yml
+# Creates a GitHub release (tag "v<VERSION>") whenever a push to main changes the VERSION file.
+# Already-released versions are skipped, so re-runs and unrelated pushes are harmless.
+name: Release from VERSION
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch: # manual "Run workflow" button, e.g. to release the current VERSION after first adding this file
+
+permissions:
+  contents: write # required to create tags and releases
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create release if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION must look like 1.2.3 (got '$VERSION')"
+            exit 1
+          fi
+          TAG="v$VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released, nothing to do."
+            exit 0
+          fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          echo "Created release $TAG at $GITHUB_SHA"
