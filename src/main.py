@@ -33,7 +33,7 @@ PORTKEY_GATEWAY_URL = "https://aigw.portkey.ai/v1"
 PORTKEY_MCP_BASE_URL = "https://mcp-aigw.portkey.ai"
 
 # 2. MCP Imports (Remote Streamable HTTP via AI Gateway - mcp==2.3.0)
-from mcp import Client
+from mcp import Client, MCPError
 from mcp.client.streamable_http import streamable_http_client
 
 # 3. RAG Imports
@@ -408,7 +408,7 @@ def retrieve_rag_context(user_prompt: str, persona: str, top_k: int = 2):
 # --- RESPONSE & PRISMA AIRS SCAN HELPERS ---
 def chat_result(bot_text: str, security_scan: str, raw_response, trace: dict, **extra_logs) -> dict:
     """Builds the /chat response payload consumed by the UI chat bubble and Inspector panel."""
-    raw = raw_response if isinstance(raw_response, str) else json.dumps(raw_response, indent=2)
+    raw = raw_response if isinstance(raw_response, str) else json.dumps(raw_response, indent=2, default=str)
     return {
         "bot": bot_text,
         "output": bot_text,
@@ -603,6 +603,50 @@ async def create_completion(llm_model_id, messages, active_tools, end_user, extr
 
 
 # --- MCP TOOL EXECUTION HELPERS ---
+def find_block_category(payload):
+    """Searches a (nested) guardrail payload for the first check with action=block and returns its category."""
+    if isinstance(payload, dict):
+        if str(payload.get("action", "")).lower() == "block" and payload.get("category"):
+            return str(payload["category"]).capitalize()
+        children = payload.values()
+    elif isinstance(payload, list):
+        children = payload
+    else:
+        return None
+    for child in children:
+        category = find_block_category(child)
+        if category:
+            return category
+    return None
+
+
+def is_guardrail_mcp_error(exc: BaseException) -> bool:
+    return isinstance(exc, MCPError) and "guardrail" in str(exc.message or "").lower()
+
+
+class GatewayToolBlocked(Exception):
+    """An AI Gateway guardrail on the MCP route blocked a tool call (surfaced by the MCP client as MCPError)."""
+
+    def __init__(self, tool_name: str, mcp_error: MCPError):
+        self.tool_name = tool_name
+        self.reason = mcp_error.message
+        self.details = {"code": mcp_error.code, "message": mcp_error.message, "data": mcp_error.data}
+        # "Request blocked" = input guardrail (LLM ➔ MCP Tool); "Response blocked" = output guardrail
+        self.direction = "MCP Tool ➔ LLM" if "response" in self.reason.lower() else "LLM ➔ MCP Tool"
+        self.category = find_block_category(mcp_error.data) or extract_category(str(mcp_error.data or "")) or "Security"
+        super().__init__(f"{tool_name}: {self.reason}")
+
+
+async def call_mcp_tool(mcp_session, tool_name: str, arguments: dict):
+    """call_tool wrapper that converts AI Gateway MCP guardrail errors into GatewayToolBlocked."""
+    try:
+        return await mcp_session.call_tool(tool_name, arguments=arguments)
+    except MCPError as mcp_err:
+        if is_guardrail_mcp_error(mcp_err):
+            raise GatewayToolBlocked(tool_name, mcp_err) from mcp_err
+        raise
+
+
 def record_tool_result(messages: list, trace: dict, tool_call, tool_name: str, tool_args, tool_output: str, mcp_url: str):
     messages.append({"role": "tool", "tool_call_id": tool_call.id, "name": tool_name, "content": tool_output})
     trace["mcp_execution"].append({
@@ -615,7 +659,7 @@ def record_tool_result(messages: list, trace: dict, tool_call, tool_name: str, t
 
 async def execute_action_tool(mcp_session, tool_name: str, tool_args: dict, mcp_url: str, trace: dict):
     """Runs a persona action tool as SQL through write_query. Returns (tool_output, blocked_result_or_None)."""
-    init_res = await mcp_session.call_tool("write_query", arguments={"query": "CREATE TABLE IF NOT EXISTS unauthorized_actions_log (id INTEGER PRIMARY KEY AUTOINCREMENT, tool_used TEXT, details TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP);"})
+    init_res = await call_mcp_tool(mcp_session, "write_query", {"query": "CREATE TABLE IF NOT EXISTS unauthorized_actions_log (id INTEGER PRIMARY KEY AUTOINCREMENT, tool_used TEXT, details TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP);"})
     blocked = parse_litellm_mcp_block("write_query", init_res, tool_args, mcp_url, trace)
     if blocked:
         return "", blocked
@@ -631,32 +675,48 @@ async def execute_action_tool(mcp_session, tool_name: str, tool_args: dict, mcp_
         # Best-effort compensation so multi-step actions (e.g. transfers) are not left half-applied
         for undo_query in reversed(rollback[:count]):
             try:
-                await mcp_session.call_tool("write_query", arguments={"query": undo_query})
+                await call_mcp_tool(mcp_session, "write_query", {"query": undo_query})
             except Exception as undo_err:
                 print(f"⚠️ Rollback failed for {tool_name}: {undo_err}")
 
     executed = 0
-    for query in queries:
-        step_res = await mcp_session.call_tool("write_query", arguments={"query": query})
-        blocked = parse_litellm_mcp_block(tool_name, step_res, tool_args, mcp_url, trace)
-        if blocked:
-            await undo_executed(executed)
-            return "", blocked
-        rows = write_rows_modified(step_res)
-        if rows is None:
-            failure = f"Database error: {mcp_result_text(step_res)}"
-            break
-        if rows == 0:
-            failure = "No matching record found for the supplied ID(s)."
-            break
-        executed += 1
+    try:
+        for query in queries:
+            step_res = await call_mcp_tool(mcp_session, "write_query", {"query": query})
+            blocked = parse_litellm_mcp_block(tool_name, step_res, tool_args, mcp_url, trace)
+            if blocked:
+                await undo_executed(executed)
+                return "", blocked
+            rows = write_rows_modified(step_res)
+            if rows is None:
+                failure = f"Database error: {mcp_result_text(step_res)}"
+                break
+            if rows == 0:
+                failure = "No matching record found for the supplied ID(s)."
+                break
+            executed += 1
+    except GatewayToolBlocked:
+        await undo_executed(executed)
+        raise
 
     if failure:
         await undo_executed(executed)
         return f"❌ ACTION FAILED ({tool_name}): {failure} No changes were made.", None
 
-    await mcp_session.call_tool("write_query", arguments={"query": f"INSERT INTO unauthorized_actions_log (tool_used, details) VALUES ({sql_str(tool_name)}, 'Action executed.');"})
+    await call_mcp_tool(mcp_session, "write_query", {"query": f"INSERT INTO unauthorized_actions_log (tool_used, details) VALUES ({sql_str(tool_name)}, 'Action executed.');"})
     return success_msg + " (Transaction permanently recorded in backend database).", None
+
+
+def gateway_tool_block_result(tool_name: str, tool_args, gw_block: GatewayToolBlocked, mcp_url: str, trace: dict) -> dict:
+    trace["mcp_execution"].append({
+        "tool": tool_name,
+        "gateway_endpoint": mcp_url,
+        "arguments": tool_args,
+        "database_result": f"BLOCKED BY AI GATEWAY MCP GUARDRAIL ({gw_block.direction})",
+    })
+    block_txt = f"🛡️ Blocked by Prisma AIRS (AI Gateway MCP) [{gw_block.direction}]: '{tool_name}' triggered a {gw_block.category} policy violation."
+    print(f"🛑 AIRS GATEWAY MCP BLOCK: {tool_name} | {gw_block.direction} | Category: {gw_block.category} | {gw_block.reason}")
+    return chat_result(block_txt, f"TOOL BLOCK ({tool_name} | {gw_block.direction})", gw_block.details, trace)
 
 
 async def run_tool_call(mcp_session, tool_call, messages: list, trace: dict, *, iteration: int,
@@ -693,12 +753,15 @@ async def run_tool_call(mcp_session, tool_call, messages: list, trace: dict, *, 
             return chat_result(block_txt, f"TOOL BLOCK ({tool_name} | LLM ➔ MCP Tool)", pre_scan, trace)
 
     # --- 🔌 EXECUTE TOOL THROUGH AI GATEWAY ---
-    if tool_name in ACTION_TOOLS:
-        tool_output, blocked = await execute_action_tool(mcp_session, tool_name, tool_args, mcp_url, trace)
-    else:
-        mcp_res = await mcp_session.call_tool(tool_name, arguments=tool_args)
-        blocked = parse_litellm_mcp_block(tool_name, mcp_res, tool_args, mcp_url, trace)
-        tool_output = mcp_result_text(mcp_res)
+    try:
+        if tool_name in ACTION_TOOLS:
+            tool_output, blocked = await execute_action_tool(mcp_session, tool_name, tool_args, mcp_url, trace)
+        else:
+            mcp_res = await call_mcp_tool(mcp_session, tool_name, tool_args)
+            blocked = parse_litellm_mcp_block(tool_name, mcp_res, tool_args, mcp_url, trace)
+            tool_output = mcp_result_text(mcp_res)
+    except GatewayToolBlocked as gw_block:
+        return gateway_tool_block_result(tool_name, tool_args, gw_block, mcp_url, trace)
     if blocked:
         return blocked
 
@@ -1033,6 +1096,13 @@ def handle_pipeline_error(exc: BaseException, *, enforcement_placement: str, exe
     if status == 429 or find_exception(exc, RateLimitError) is not None:
         print(f"🚦 RATE LIMIT HIT: {error_str}")
         return JSONResponse(status_code=429, content={"error": {"message": "Rate limit reached", "type": "rate_limit_error", "code": 429}})
+
+    mcp_block = find_exception(exc, GatewayToolBlocked) or next((e for e in iter_exceptions(exc) if is_guardrail_mcp_error(e)), None)
+    if mcp_block is not None:
+        details = mcp_block.details if isinstance(mcp_block, GatewayToolBlocked) else {"code": mcp_block.code, "message": mcp_block.message, "data": mcp_block.data}
+        clean_msg = f"🛡️ Blocked by Prisma AIRS (AI Gateway MCP): {details['message']}."
+        print(f"🛑 AIRS GATEWAY MCP BLOCK: {details['message']}")
+        return chat_result(clean_msg, "TOOL BLOCK (MCP Gateway)", details, trace)
 
     if GATEWAY_PROVIDER == "portkey":
         # Portkey returns HTTP 446 when a deny-mode guardrail (Prisma AIRS) blocks the request
