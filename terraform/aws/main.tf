@@ -302,9 +302,10 @@ resource "aws_iam_role_policy" "bedrock_access" {
     Version = "2012-10-17"
     Statement = [
       {
+        # Converse/ConverseStream are authorized by these two actions ("bedrock:Converse" is not a real IAM action)
         Action = [
           "bedrock:InvokeModel",
-          "bedrock:Converse"
+          "bedrock:InvokeModelWithResponseStream"
         ]
         Effect   = "Allow"
         Resource = "*"

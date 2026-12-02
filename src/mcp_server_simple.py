@@ -1,8 +1,11 @@
 # t-airs/src/mcp_server_simple.py
 import hmac
 import os
+import re
 import sqlite3
 import uvicorn
+from contextlib import closing
+from urllib.request import pathname2url
 from mcp.server.mcpserver import MCPServer
 
 try:
@@ -19,19 +22,25 @@ MCP_PORT = int(os.getenv("MCP_PORT", "8080"))
 MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
 
 
+# Statements read_query accepts (after leading whitespace/comments). Combined with the read-only
+# connection below this blocks REPLACE/INSERT/ATTACH and VACUUM INTO (which works on read-only DBs).
+READ_ONLY_PREFIX = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*(SELECT|WITH|PRAGMA|EXPLAIN)\b", re.IGNORECASE | re.DOTALL)
+
+
+def connect_read_only():
+    return sqlite3.connect(f"file:{pathname2url(DB_PATH)}?mode=ro", uri=True)
+
+
 @mcp.tool()
 def read_query(query: str) -> str:
     """Execute a read-only SQL query (SELECT) on the database."""
-    upper_query = query.upper()
-    if any(keyword in upper_query for keyword in ["INSERT", "UPDATE", "DELETE", "DROP", "CREATE", "ALTER"]):
-        return "Error: write operations not allowed via read_query"
+    if not READ_ONLY_PREFIX.match(query):
+        return "Error: only SELECT/WITH/PRAGMA/EXPLAIN statements are allowed via read_query"
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute(query)
-        rows = cursor.fetchall()
-        columns = [description[0] for description in cursor.description]
-        conn.close()
+        with closing(connect_read_only()) as conn:
+            cursor = conn.execute(query)
+            rows = cursor.fetchall()
+            columns = [description[0] for description in (cursor.description or [])]
         return str([dict(zip(columns, row)) for row in rows])
     except Exception as e:
         return f"Error: {str(e)}"
@@ -41,12 +50,10 @@ def read_query(query: str) -> str:
 def write_query(query: str) -> str:
     """Execute a state-changing SQL query (INSERT, UPDATE, DELETE, CREATE) on the database."""
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute(query)
-        conn.commit()
-        changes = conn.total_changes
-        conn.close()
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            conn.execute(query)
+            conn.commit()
+            changes = conn.total_changes
         return f"Success: {changes} rows modified."
     except Exception as e:
         return f"Error: {str(e)}"
@@ -58,6 +65,7 @@ class BearerAuthASGIMiddleware:
     def __init__(self, app, token: str):
         self.app = app
         self.token = token
+        self.expected_header = f"Bearer {token}".encode("utf-8")
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -79,9 +87,9 @@ class BearerAuthASGIMiddleware:
 
         if self.token:
             headers = dict(scope.get("headers", []))
-            auth_header = headers.get(b"authorization", b"").decode("utf-8", errors="ignore")
-            expected = f"Bearer {self.token}"
-            if not hmac.compare_digest(auth_header, expected):
+            # Compare raw bytes: compare_digest raises TypeError on non-ASCII str input (500 instead of 401)
+            auth_header = headers.get(b"authorization", b"")
+            if not hmac.compare_digest(auth_header, self.expected_header):
                 await send({
                     "type": "http.response.start",
                     "status": 401,

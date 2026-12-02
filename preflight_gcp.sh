@@ -220,27 +220,25 @@ if [ "$GW_PROVIDER" = "portkey" ]; then
         fi
 
         echo "📡 Verifying Prisma AIRS AI Gateway (LLM) Connectivity..."
-        python3 -c "
-import sys, urllib.request, urllib.error
+        # Secrets are passed via the environment (not interpolated into the script) so they never appear in `ps`
+        TF_VAR_portkey_api_key="$TF_VAR_portkey_api_key" TF_VAR_portkey_slug="$TF_VAR_portkey_slug" python3 - <<'PY'
+import os, sys, urllib.request, urllib.error
 try:
-    headers = {'x-portkey-api-key': '$TF_VAR_portkey_api_key', 'User-Agent': 'Mozilla/5.0'}
-    if '$TF_VAR_portkey_slug':
-        headers['x-portkey-virtual-key'] = '$TF_VAR_portkey_slug'
-    req = urllib.request.Request(
-        'https://aigw.portkey.ai/v1/models',
-        headers=headers
-    )
+    headers = {'x-portkey-api-key': os.environ['TF_VAR_portkey_api_key'], 'User-Agent': 'Mozilla/5.0'}
+    if os.environ.get('TF_VAR_portkey_slug'):
+        headers['x-portkey-virtual-key'] = os.environ['TF_VAR_portkey_slug']
+    req = urllib.request.Request('https://aigw.portkey.ai/v1/models', headers=headers)
     with urllib.request.urlopen(req, timeout=5) as response:
         if response.status == 200:
             print('✅ Prisma AIRS AI Gateway (LLM) connectivity and API key verified.')
             sys.exit(0)
 except urllib.error.HTTPError as e:
-    print(f'❌ AI Gateway LLM API Error ({e.code}): {e.read().decode(\"utf-8\")}')
+    print(f'❌ AI Gateway LLM API Error ({e.code}): {e.read().decode("utf-8")}')
     sys.exit(1)
 except Exception as e:
     print(f'❌ Network Error: {e}')
     sys.exit(1)
-"
+PY
         if [ $? -ne 0 ]; then
             FAILED=1
         fi
@@ -250,8 +248,7 @@ except Exception as e:
         echo "📡 Probing Prisma AIRS AI Gateway (MCP: $MCP_GW_URL)..."
         MCP_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 8 \
             -X POST "$MCP_GW_URL" \
-            -H "Authorization: Bearer $TF_VAR_portkey_api_key" \
-            -H "x-portkey-api-key: $TF_VAR_portkey_api_key" \
+            -H @<(printf 'Authorization: Bearer %s\nx-portkey-api-key: %s\n' "$TF_VAR_portkey_api_key" "$TF_VAR_portkey_api_key") \
             -H "Content-Type: application/json" \
             -H "Accept: application/json, text/event-stream" \
             -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"preflight","version":"1.0"}}}')

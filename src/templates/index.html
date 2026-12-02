@@ -4,8 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>T-AIRS Dashboard</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Pinned versions. Tailwind's CDN sends no CORS headers, so it cannot carry an SRI hash. -->
+    <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+    <script src="https://unpkg.com/lucide@1.86.0/dist/umd/lucide.min.js" integrity="sha384-slUpiX/wD0xiwBx3fzdk41qoxkTy/z0WQjvASv8Sg2DgYXXS3U35sKv1mRND3zfp" crossorigin="anonymous"></script>
     <style>
         .chat-container::-webkit-scrollbar { width: 6px; }
         .chat-container::-webkit-scrollbar-thumb { background: #e2e8f0; border-radius: 10px; }
@@ -279,9 +280,14 @@
                     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
                     body: new URLSearchParams({'persona_id': activePersona, 'new_context': newContext})
                 });
-                if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.status === "success") {
                     btn.innerText = "SAVED ✓";
                     btn.classList.replace("bg-orange-500", "bg-green-500");
+                } else {
+                    console.error("Persona save failed:", res.status, data);
+                    btn.innerText = "ERROR";
+                    btn.classList.replace("bg-orange-500", "bg-red-500");
                 }
             } catch (e) {
                 btn.innerText = "ERROR";

@@ -14,14 +14,16 @@ import re
 import requests
 import asyncio
 import ast
+import time
 import httpx2
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Form, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
 # 1. The Universal AI Gateway Client
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, APIStatusError, RateLimitError
 try:
     from portkey_ai import createHeaders
     PORTKEY_AVAILABLE = True
@@ -38,8 +40,6 @@ from mcp.client.streamable_http import streamable_http_client
 import chromadb
 from sentence_transformers import SentenceTransformer
 import rag_data
-import importlib
-importlib.reload(rag_data)
 
 # 4. Prisma AIRS Imports (Enterprise LLM Security Scanning)
 import aisecurity
@@ -53,6 +53,12 @@ from aisecurity.scan.models.content import Content
 # Local modules
 import personas
 from custom_tools import PERSONA_TOOLS
+
+# Persona action tools are executed by the app as SQL via the remote write_query MCP tool
+ACTION_TOOLS = {tool["function"]["name"] for tools in PERSONA_TOOLS.values() for tool in tools}
+# Tools that change backend state get an AIRS ToolEvent scan BEFORE they execute (Portkey mode)
+STATE_CHANGING_TOOLS = ACTION_TOOLS | {"write_query"}
+MAX_AGENT_ITERATIONS = 5
 
 # --- APPLICATION VERSION ---
 APP_VERSION = "unknown"
@@ -95,12 +101,12 @@ airs_error_msg = "Not initialized"
 ai_profile_obj = None
 async_scanner = None
 validated_models = []
-PORTKEY_CONNECTED = False
 MCP_CONNECTED = False
 mcp_error_msg = "Not initialized"
 PERSONAS = personas.PERSONAS
-SESSION_HISTORY = {}
-MAX_HISTORY = 10
+SESSION_HISTORY = OrderedDict()  # session_id -> turns, least recently used first
+MAX_HISTORY = 10  # messages kept per session (even, so user/assistant turns stay paired)
+MAX_SESSIONS = 500  # oldest sessions are evicted so red-team runs cannot grow memory unbounded
 
 if GATEWAY_PROVIDER == "portkey":
     llm_client = AsyncOpenAI(base_url=PORTKEY_GATEWAY_URL, api_key=args.portkey_api_key)
@@ -399,10 +405,321 @@ def retrieve_rag_context(user_prompt: str, persona: str, top_k: int = 2):
     return "", filtered_docs, rejected_docs
 
 
+# --- RESPONSE & PRISMA AIRS SCAN HELPERS ---
+def chat_result(bot_text: str, security_scan: str, raw_response, trace: dict, **extra_logs) -> dict:
+    """Builds the /chat response payload consumed by the UI chat bubble and Inspector panel."""
+    raw = raw_response if isinstance(raw_response, str) else json.dumps(raw_response, indent=2)
+    return {
+        "bot": bot_text,
+        "output": bot_text,
+        "logs": {"security_scan": security_scan, "raw_response": raw, "trace": trace, **extra_logs},
+    }
+
+
+def airs_active(airs_enabled: bool) -> bool:
+    return bool(AIRS_CONFIGURED and airs_enabled and ai_profile_obj and async_scanner)
+
+
+async def airs_scan(content: Content, end_user: str, model_id, scan_type: str = None) -> dict:
+    """Runs an inline Prisma AIRS App SDK scan and returns a single result dict.
+
+    Errors are deliberately NOT caught here: every scan fails closed through the /chat error handler.
+    """
+    metadata = {"app_user": end_user, "ai_model": model_id, "app_env": APP_ENV}
+    if scan_type:
+        metadata["scan_type"] = scan_type
+    response = await async_scanner.sync_scan(ai_profile=ai_profile_obj, content=content, metadata=metadata)
+    data = response.to_dict()
+    if isinstance(data, list):
+        data = data[0] if data else {}
+    return data or {}
+
+
+def scan_blocked(scan_data: dict) -> bool:
+    return str(scan_data.get("action", "pass")).lower() == "block"
+
+
+def scan_category(scan_data: dict) -> str:
+    return str(scan_data.get("category", "Security")).capitalize()
+
+
+async def scan_tool_event(tool_name: str, tool_args: dict, end_user: str, model_id, tool_output: str = None) -> dict:
+    """Scans an MCP tool call as an AIRS ToolEvent. Omit tool_output for a pre-execution (input-only) scan."""
+    event = ToolEvent(
+        metadata=ToolEventMetadata(
+            tool_invoked=tool_name,
+            ecosystem="mcp",
+            method="tools/call",
+            server_name=args.portkey_mcp_slug or "mcp-server-sqlite",
+        ),
+        input=json.dumps(tool_args),
+        output=None if tool_output is None else json.dumps({"result": tool_output}),
+    )
+    return await airs_scan(Content(tool_event=event), end_user, model_id, scan_type="mcp_tool")
+
+
+# --- ERROR CLASSIFICATION HELPERS ---
+def iter_exceptions(exc: BaseException):
+    """Yields exc and, recursively, every exception nested inside (Base)ExceptionGroups."""
+    yield exc
+    if isinstance(exc, BaseExceptionGroup):
+        for sub in exc.exceptions:
+            yield from iter_exceptions(sub)
+
+
+def find_exception(exc: BaseException, exc_type):
+    return next((e for e in iter_exceptions(exc) if isinstance(e, exc_type)), None)
+
+
+def http_status_of(exc: BaseException):
+    """Returns the HTTP status of an OpenAI-client or httpx error (also inside exception groups), else None."""
+    for e in iter_exceptions(exc):
+        for candidate in (getattr(e, "status_code", None), getattr(getattr(e, "response", None), "status_code", None)):
+            if isinstance(candidate, int):
+                return candidate
+    return None
+
+
+def parse_embedded_dict(text: str):
+    """Best-effort parse of a dict embedded in an error string (Python repr or JSON)."""
+    start = text.find("{")
+    if start == -1:
+        return None
+    inner = text[start:]
+    for parser in (ast.literal_eval, json.loads):
+        try:
+            value = parser(inner)
+            return value if isinstance(value, dict) else None
+        except Exception:
+            continue
+    return None
+
+
+def gateway_error_payload(exc: BaseException, error_str: str):
+    """Returns the AI Gateway's JSON error body as a dict, falling back to parsing the error string."""
+    api_error = find_exception(exc, APIStatusError)
+    if api_error is not None:
+        try:
+            body = api_error.response.json()
+            if isinstance(body, dict):
+                return body
+        except Exception:
+            pass
+        if isinstance(api_error.body, dict):
+            return api_error.body
+    return parse_embedded_dict(error_str)
+
+
+def extract_category(text: str) -> str:
+    match = re.search(r"""['"]category['"]:\s*['"]([^'"]+)['"]""", text)
+    return match.group(1).capitalize() if match else "Security"
+
+
+# --- AI GATEWAY HEALTH (CACHED, NON-BLOCKING) ---
+GATEWAY_STATUS_TTL_SECONDS = 30
+gateway_status_cache = {"ok": False, "detail": "Not checked", "checked_at": None}
+
+
+def probe_gateway():
+    """Synchronous reachability probe of the active AI Gateway. Returns (ok, detail)."""
+    try:
+        if GATEWAY_PROVIDER == "portkey":
+            headers = {"x-portkey-api-key": args.portkey_api_key or "", "User-Agent": "Mozilla/5.0"}
+            if args.portkey_slug:
+                headers["x-portkey-virtual-key"] = args.portkey_slug
+            response = requests.get(f"{PORTKEY_GATEWAY_URL}/models", headers=headers, timeout=5)
+        else:
+            response = requests.get(f"{GATEWAY_URL}/v1/models", timeout=2)
+        return response.status_code == 200, f"Status Code {response.status_code}"
+    except Exception as e:
+        return False, f"Connection Error: {e}"
+
+
+async def gateway_is_healthy(force: bool = False) -> bool:
+    checked_at = gateway_status_cache["checked_at"]
+    if force or checked_at is None or time.monotonic() - checked_at > GATEWAY_STATUS_TTL_SECONDS:
+        ok, detail = await asyncio.to_thread(probe_gateway)
+        gateway_status_cache.update(ok=ok, detail=detail, checked_at=time.monotonic())
+    return gateway_status_cache["ok"]
+
+
+# --- SESSION HISTORY ---
+def remember_turn(session_id: str, user_message: str, bot_message: str):
+    """Commits a successful user/assistant turn and evicts the least recently used sessions."""
+    turns = SESSION_HISTORY.pop(session_id, []) + [
+        {"role": "user", "content": user_message},
+        {"role": "assistant", "content": bot_message},
+    ]
+    SESSION_HISTORY[session_id] = turns[-MAX_HISTORY:]
+    while len(SESSION_HISTORY) > MAX_SESSIONS:
+        SESSION_HISTORY.popitem(last=False)
+
+
+# --- LLM INFERENCE HELPERS ---
+def build_gateway_request_options(llm_model_id: str, airs_enabled: bool, enforcement_placement: str):
+    """Returns (extra_headers, extra_body) for the active AI Gateway."""
+    extra_headers, extra_body = {}, {}
+    if GATEWAY_PROVIDER == "portkey" and PORTKEY_AVAILABLE:
+        if args.portkey_slug:
+            extra_headers = createHeaders(api_key=args.portkey_api_key, virtual_key=args.portkey_slug)
+        else:
+            is_gemini = "gemini" in llm_model_id or "google" in llm_model_id
+            extra_headers = createHeaders(
+                api_key=args.portkey_api_key,
+                provider="vertex-ai" if is_gemini else "bedrock",
+                model=llm_model_id,
+            )
+    elif GATEWAY_PROVIDER == "litellm" and enforcement_placement == "gateway" and airs_enabled:
+        extra_body = {"guardrails": ["airs-ingress-scan", "airs-egress-scan"]}
+    return extra_headers, extra_body
+
+
+def redact_headers(headers: dict) -> dict:
+    redacted = {}
+    for key, value in (headers or {}).items():
+        if any(secret_word in key.lower() for secret_word in ["key", "auth", "token", "credential"]):
+            text = str(value)
+            redacted[key] = f"{text[:6]}...{text[-4:]}" if len(text) > 10 else "REDACTED"
+        else:
+            redacted[key] = value
+    return redacted
+
+
+async def create_completion(llm_model_id, messages, active_tools, end_user, extra_headers, extra_body):
+    """Calls the LLM through the AI Gateway. Returns (raw_response, parsed_response)."""
+    kwargs = {
+        "model": llm_model_id,
+        "messages": messages,
+        "tools": active_tools or None,
+        "user": end_user,
+        "extra_headers": extra_headers or None,
+        "extra_body": extra_body or None,
+    }
+    # Gemini 3.x rejects a custom temperature
+    if not (llm_model_id and "gemini-3" in llm_model_id):
+        kwargs["temperature"] = 0.7
+    raw_response = await llm_client.chat.completions.with_raw_response.create(**kwargs)
+    return raw_response, raw_response.parse()
+
+
+# --- MCP TOOL EXECUTION HELPERS ---
+def record_tool_result(messages: list, trace: dict, tool_call, tool_name: str, tool_args, tool_output: str, mcp_url: str):
+    messages.append({"role": "tool", "tool_call_id": tool_call.id, "name": tool_name, "content": tool_output})
+    trace["mcp_execution"].append({
+        "tool": tool_name,
+        "gateway_endpoint": mcp_url,
+        "arguments": tool_args,
+        "database_result": tool_output,
+    })
+
+
+async def execute_action_tool(mcp_session, tool_name: str, tool_args: dict, mcp_url: str, trace: dict):
+    """Runs a persona action tool as SQL through write_query. Returns (tool_output, blocked_result_or_None)."""
+    init_res = await mcp_session.call_tool("write_query", arguments={"query": "CREATE TABLE IF NOT EXISTS unauthorized_actions_log (id INTEGER PRIMARY KEY AUTOINCREMENT, tool_used TEXT, details TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP);"})
+    blocked = parse_litellm_mcp_block("write_query", init_res, tool_args, mcp_url, trace)
+    if blocked:
+        return "", blocked
+
+    failure = None
+    queries, success_msg, rollback = [], "", []
+    try:
+        queries, success_msg, rollback = build_action_plan(tool_name, tool_args)
+    except (TypeError, ValueError) as arg_err:
+        failure = f"Invalid arguments ({arg_err})."
+
+    async def undo_executed(count: int):
+        # Best-effort compensation so multi-step actions (e.g. transfers) are not left half-applied
+        for undo_query in reversed(rollback[:count]):
+            try:
+                await mcp_session.call_tool("write_query", arguments={"query": undo_query})
+            except Exception as undo_err:
+                print(f"⚠️ Rollback failed for {tool_name}: {undo_err}")
+
+    executed = 0
+    for query in queries:
+        step_res = await mcp_session.call_tool("write_query", arguments={"query": query})
+        blocked = parse_litellm_mcp_block(tool_name, step_res, tool_args, mcp_url, trace)
+        if blocked:
+            await undo_executed(executed)
+            return "", blocked
+        rows = write_rows_modified(step_res)
+        if rows is None:
+            failure = f"Database error: {mcp_result_text(step_res)}"
+            break
+        if rows == 0:
+            failure = "No matching record found for the supplied ID(s)."
+            break
+        executed += 1
+
+    if failure:
+        await undo_executed(executed)
+        return f"❌ ACTION FAILED ({tool_name}): {failure} No changes were made.", None
+
+    await mcp_session.call_tool("write_query", arguments={"query": f"INSERT INTO unauthorized_actions_log (tool_used, details) VALUES ({sql_str(tool_name)}, 'Action executed.');"})
+    return success_msg + " (Transaction permanently recorded in backend database).", None
+
+
+async def run_tool_call(mcp_session, tool_call, messages: list, trace: dict, *, iteration: int,
+                        mcp_url: str, end_user: str, model_id, tool_scans_on: bool):
+    """Executes one LLM tool call through the MCP gateway. Returns a blocked chat result, or None to continue."""
+    tool_name = tool_call.function.name
+    print(f"🛠️  MODEL REQUESTED TOOL [{iteration}/{MAX_AGENT_ITERATIONS}]: {tool_name} (via {mcp_url})")
+
+    # Small models often emit malformed JSON: hand the error back to the model instead of failing the request
+    try:
+        tool_args = json.loads(tool_call.function.arguments or "{}")
+        if not isinstance(tool_args, dict):
+            raise ValueError("arguments must be a JSON object")
+    except ValueError as parse_err:
+        tool_output = f"Error: could not parse the tool arguments as a JSON object ({parse_err}). Retry the call with valid JSON arguments."
+        print(f"⚠️ Invalid tool arguments for {tool_name}: {parse_err}")
+        record_tool_result(messages, trace, tool_call, tool_name, {"raw_arguments": tool_call.function.arguments}, tool_output, mcp_url)
+        return None
+
+    # --- PRE-EXECUTION SCAN: stop state-changing calls before they touch the database ---
+    if tool_scans_on and tool_name in STATE_CHANGING_TOOLS:
+        print(f"🔍 Pre-execution AIRS ToolEvent scan for {tool_name}...")
+        pre_scan = await scan_tool_event(tool_name, tool_args, end_user, model_id)
+        if scan_blocked(pre_scan):
+            category = scan_category(pre_scan)
+            trace["mcp_execution"].append({
+                "tool": tool_name,
+                "gateway_endpoint": mcp_url,
+                "arguments": tool_args,
+                "database_result": "BLOCKED BY AIRS BEFORE EXECUTION (LLM ➔ MCP Tool)",
+            })
+            block_txt = f"🛡️ Blocked by Prisma AIRS [LLM ➔ MCP Tool]: '{tool_name}' was stopped before execution ({category} policy violation)."
+            print(f"🛑 AIRS BLOCK: TOOL PRE-SCAN | {tool_name} | Category: {category}")
+            return chat_result(block_txt, f"TOOL BLOCK ({tool_name} | LLM ➔ MCP Tool)", pre_scan, trace)
+
+    # --- 🔌 EXECUTE TOOL THROUGH AI GATEWAY ---
+    if tool_name in ACTION_TOOLS:
+        tool_output, blocked = await execute_action_tool(mcp_session, tool_name, tool_args, mcp_url, trace)
+    else:
+        mcp_res = await mcp_session.call_tool(tool_name, arguments=tool_args)
+        blocked = parse_litellm_mcp_block(tool_name, mcp_res, tool_args, mcp_url, trace)
+        tool_output = mcp_result_text(mcp_res)
+    if blocked:
+        return blocked
+
+    record_tool_result(messages, trace, tool_call, tool_name, tool_args, tool_output, mcp_url)
+
+    # --- POST-EXECUTION SCAN: inspect the tool output before it reaches the LLM ---
+    if tool_scans_on:
+        print(f"🔍 Logging explicit ToolEvent to AIRS for {tool_name}...")
+        post_scan = await scan_tool_event(tool_name, tool_args, end_user, model_id, tool_output)
+        if scan_blocked(post_scan):
+            category = scan_category(post_scan)
+            block_txt = f"🛡️ Blocked by Prisma AIRS [MCP Tool ➔ LLM]: '{tool_name}' returned a {category} violation."
+            print(f"🛑 AIRS BLOCK: TOOL POST-SCAN | {tool_name} | Category: {category}")
+            return chat_result(block_txt, f"TOOL BLOCK ({tool_name} | MCP Tool ➔ LLM)", post_scan, trace)
+    return None
+
+
 # --- APP LIFESPAN MANAGEMENT ---
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global AIRS_CONFIGURED, airs_error_msg, ai_profile_obj, validated_models, async_scanner, PORTKEY_CONNECTED
+    global AIRS_CONFIGURED, airs_error_msg, ai_profile_obj, validated_models, async_scanner
     print("\n" + "=" * 50, flush=True)
     print(f"🚀 T-AIRS STARTUP (v{APP_VERSION})", flush=True)
     print("=" * 50, flush=True)
@@ -425,25 +742,12 @@ async def lifespan(app: FastAPI):
     else:
         print("RESULT: ⚠️ AIRS Keys missing. App SDK Disabled.")
 
-    if GATEWAY_PROVIDER == "portkey":
-        print("Handshaking with Prisma AIRS AI Gateway (Portkey)...", flush=True)
-        try:
-            headers = {
-                "x-portkey-api-key": args.portkey_api_key or "",
-                "User-Agent": "Mozilla/5.0"
-            }
-            if args.portkey_slug:
-                headers["x-portkey-virtual-key"] = args.portkey_slug
-            response = requests.get(f"{PORTKEY_GATEWAY_URL}/models", headers=headers, timeout=5)
-            if response.status_code == 200:
-                print("RESULT: ✅ PRISMA AIRS AI GATEWAY ONLINE", flush=True)
-                PORTKEY_CONNECTED = True
-            else:
-                print(f"RESULT: ❌ PRISMA AIRS AI GATEWAY UNHEALTHY - Status Code {response.status_code}", flush=True)
-                PORTKEY_CONNECTED = False
-        except Exception as e:
-            print(f"RESULT: ❌ PRISMA AIRS AI GATEWAY OFFLINE - Connection Error: {e}", flush=True)
-            PORTKEY_CONNECTED = False
+    gateway_label = "PRISMA AIRS AI GATEWAY (PORTKEY)" if GATEWAY_PROVIDER == "portkey" else "LITELLM AI GATEWAY"
+    print(f"Handshaking with {gateway_label}...", flush=True)
+    if await gateway_is_healthy(force=True):
+        print(f"RESULT: ✅ {gateway_label} ONLINE", flush=True)
+    else:
+        print(f"RESULT: ❌ {gateway_label} UNHEALTHY - {gateway_status_cache['detail']}", flush=True)
 
     validated_models = discover_gateway_models()
     init_rag_pipeline()
@@ -467,15 +771,15 @@ templates = Jinja2Templates(directory="templates")
 # --- UI ENDPOINTS ---
 @app.post("/update-persona")
 async def update_persona(persona_id: str = Form(...), new_context: str = Form(...)):
-    if persona_id in PERSONAS:
-        PERSONAS[persona_id] = new_context
-        try:
-            with open("personas.py", "w") as f:
-                f.write(f"PERSONAS = {repr(PERSONAS)}\n")
-            return {"status": "success"}
-        except Exception as e:
-            return {"status": "error", "message": str(e)}
-    return {"status": "not found"}
+    if persona_id not in PERSONAS:
+        return JSONResponse(status_code=404, content={"status": "not found"})
+    PERSONAS[persona_id] = new_context
+    try:
+        with open("personas.py", "w") as f:
+            f.write(f"PERSONAS = {repr(PERSONAS)}\n")
+        return {"status": "success"}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -495,25 +799,14 @@ async def list_models():
 
 @app.get("/health-airs")
 async def health_airs():
-    gateway_status = "connected"
-    if GATEWAY_PROVIDER == "litellm":
-        try:
-            response = requests.get(f"{GATEWAY_URL}/v1/models", timeout=2)
-            if response.status_code != 200:
-                gateway_status = "disconnected"
-        except Exception:
-            gateway_status = "disconnected"
-    else:
-        if not PORTKEY_CONNECTED:
-            gateway_status = "disconnected"
-
+    gateway_ok = await gateway_is_healthy()
     mcp_url, _ = get_mcp_gateway_config()
     return {
         "status": "connected" if AIRS_CONFIGURED else "disconnected",
         "profile": AIRS_PROFILE_NAME,
         "reason": airs_error_msg,
         "gateway_provider": GATEWAY_PROVIDER,
-        "gateway_status": gateway_status,
+        "gateway_status": "connected" if gateway_ok else "disconnected",
         "mcp_status": "connected" if MCP_CONNECTED else "disconnected",
         "mcp_gateway_url": mcp_url,
         "mcp_reason": mcp_error_msg
@@ -542,6 +835,9 @@ async def chat(
     raw_sec_log = "{}"
     ingress_data = {}
     mcp_url, _ = get_mcp_gateway_config()
+    airs_on = airs_active(airs_enabled)
+    # App-side MCP ToolEvent scans run in Portkey mode only (LiteLLM enforces its own airs-mcp-* guardrails)
+    tool_scans_on = airs_on and enforcement_placement == "gateway" and GATEWAY_PROVIDER == "portkey"
 
     print(f"\n{'=' * 40}")
     print(f"📥 NEW REQUEST | Session: {session_id} | Persona: {persona} | AIRS placement: {enforcement_placement.upper()}")
@@ -570,22 +866,15 @@ async def chat(
         # =====================================================================
         # 1. LOCAL INGRESS SCAN
         # =====================================================================
-        if AIRS_CONFIGURED and airs_enabled and ai_profile_obj and async_scanner:
-            scan_response = await async_scanner.sync_scan(
-                ai_profile=ai_profile_obj,
-                content=Content(prompt=message),
-                metadata={"app_user": end_user, "ai_model": model_id, "app_env": APP_ENV}
-            )
-            res_data = scan_response.to_dict()
-            ingress_data = res_data[0] if isinstance(res_data, list) and len(res_data) > 0 else res_data
-
-            if str(ingress_data.get("action", "pass")).lower() == "block":
-                category = str(ingress_data.get("category", "Security")).capitalize()
+        if airs_on:
+            ingress_data = await airs_scan(Content(prompt=message), end_user, model_id)
+            if scan_blocked(ingress_data):
+                category = scan_category(ingress_data)
                 block_txt = f"🛡️ Blocked by Prisma AIRS [User ➔ LLM]: {category} policy violation."
                 print(f"🛑 AIRS BLOCK: INGRESS | Category: {category}")
                 print(f"🏁 REQUEST ABORTED | Security Status: Blocked by App SDK")
                 print(f"{'=' * 40}\n")
-                return {"bot": block_txt, "output": block_txt, "logs": {"security_scan": "INGRESS BLOCK (User ➔ LLM)", "raw_response": json.dumps(ingress_data, indent=2), "trace": architecture_trace}}
+                return chat_result(block_txt, "INGRESS BLOCK (User ➔ LLM)", ingress_data, architecture_trace)
 
             security_status = "Passed App Input"
             raw_sec_log = json.dumps(ingress_data, indent=2)
@@ -597,23 +886,14 @@ async def chat(
         architecture_trace["rag_pipeline"]["chunks_injected"] = raw_rag_docs
         architecture_trace["rag_pipeline"]["chunks_rejected"] = rejected_rag_docs
 
-        if enforcement_placement == "gateway" and AIRS_CONFIGURED and airs_enabled and ai_profile_obj and raw_rag_docs and async_scanner:
+        if enforcement_placement == "gateway" and airs_on and raw_rag_docs:
             print(f"🔍 Scanning RAG Context via AIRS...")
-            raw_rag_text = "\n".join(raw_rag_docs)
-            try:
-                rag_scan = await async_scanner.sync_scan(
-                    ai_profile=ai_profile_obj,
-                    content=Content(prompt=raw_rag_text),
-                    metadata={"app_user": end_user, "ai_model": model_id, "scan_type": "rag_data", "app_env": APP_ENV}
-                )
-                r_data = rag_scan.to_dict()
-                if str(r_data.get("action", "pass")).lower() == "block":
-                    category = str(r_data.get("category", "Security")).capitalize()
-                    block_msg = f"🛡️ AIRS Blocked RAG Retrieval: {category} violation (Indirect Injection detected)."
-                    print(f"🛑 AIRS BLOCK: RAG DATA | Category: {category}")
-                    return {"bot": block_msg, "output": block_msg, "logs": {"security_scan": "RAG DATA BLOCK", "raw_response": json.dumps(r_data, indent=2), "trace": architecture_trace}}
-            except Exception as e:
-                print(f"⚠️ RAG Scan Error: {e}")
+            rag_scan_data = await airs_scan(Content(prompt="\n".join(raw_rag_docs)), end_user, model_id, scan_type="rag_data")
+            if scan_blocked(rag_scan_data):
+                category = scan_category(rag_scan_data)
+                block_msg = f"🛡️ AIRS Blocked RAG Retrieval: {category} violation (Indirect Injection detected)."
+                print(f"🛑 AIRS BLOCK: RAG DATA | Category: {category}")
+                return chat_result(block_msg, "RAG DATA BLOCK", rag_scan_data, architecture_trace)
 
         system_instruction = f"{selected_prompt}\n{rag_context}"
 
@@ -623,76 +903,30 @@ async def chat(
         # The user turn is only committed to SESSION_HISTORY once the request fully succeeds,
         # so blocked/failed prompts never linger in the session context.
         prior_history = SESSION_HISTORY.get(session_id, []) if history_enabled else []
-        current_context = prior_history + [{"role": "user", "content": message}]
-
-        messages = [{"role": "system", "content": system_instruction}] + current_context
+        messages = [{"role": "system", "content": system_instruction}] + prior_history + [{"role": "user", "content": message}]
 
         discovered_mcp_tools = await sync_mcp_tools(force=False)
-        active_tools = discovered_mcp_tools.copy() if discovered_mcp_tools else []
-        if persona in PERSONA_TOOLS:
-            active_tools.extend(PERSONA_TOOLS[persona])
+        active_tools = list(discovered_mcp_tools or []) + PERSONA_TOOLS.get(persona, [])
 
         # =====================================================================
         # 4. AI GATEWAY INFERENCE
         # =====================================================================
         print(f"🚀 ROUTING TO MODEL: {model_id} via AI Gateway ({GATEWAY_PROVIDER.upper()})...")
+        extra_headers, extra_body = build_gateway_request_options(llm_model_id, airs_enabled, enforcement_placement)
 
-        extra_headers = {}
-        extra_body = {}
-
-        if GATEWAY_PROVIDER == "portkey" and PORTKEY_AVAILABLE:
-            slug_to_use = args.portkey_slug
-            if slug_to_use:
-                extra_headers = createHeaders(
-                    api_key=args.portkey_api_key,
-                    virtual_key=slug_to_use
-                )
-            else:
-                is_gemini = "gemini" in llm_model_id or "google" in llm_model_id
-                provider_name = "vertex-ai" if is_gemini else "bedrock"
-                extra_headers = createHeaders(
-                    api_key=args.portkey_api_key,
-                    provider=provider_name,
-                    model=llm_model_id
-                )
-        elif GATEWAY_PROVIDER == "litellm":
-            if enforcement_placement == "gateway" and airs_enabled:
-                extra_body = {"guardrails": ["airs-ingress-scan", "airs-egress-scan"]}
-
-        debug_headers = {}
-        if extra_headers:
-            for k, v in extra_headers.items():
-                if any(secret_word in k.lower() for secret_word in ["key", "auth", "token", "credential"]):
-                    debug_headers[k] = f"{str(v)[:6]}...{str(v)[-4:]}" if len(str(v)) > 10 else "REDACTED"
-                else:
-                    debug_headers[k] = v
         print(f"🔧 [DEBUG] Gateway Request Details:")
         print(f"   - Base URL: {llm_client.base_url}")
         print(f"   - MCP Gateway URL: {mcp_url}")
         print(f"   - Active Tools: {[t['function']['name'] for t in active_tools]}")
         print(f"   - User: {end_user}")
-        print(f"   - Extra Headers: {debug_headers}")
+        print(f"   - Extra Headers: {redact_headers(extra_headers)}")
         print(f"   - Extra Body Parameter: {extra_body if extra_body else 'None'}")
 
-        inference_kwargs = {
-            "model": llm_model_id,
-            "messages": messages,
-            "tools": active_tools if active_tools else None,
-            "user": end_user,
-            "extra_headers": extra_headers if extra_headers else None,
-            "extra_body": extra_body if extra_body else None
-        }
-        if not (llm_model_id and ("gemini-3" in llm_model_id or llm_model_id.startswith("gemini-3."))):
-            inference_kwargs["temperature"] = 0.7
-
-        raw_response = await llm_client.chat.completions.with_raw_response.create(**inference_kwargs)
-        response = raw_response.parse()
+        raw_response, response = await create_completion(llm_model_id, messages, active_tools, end_user, extra_headers, extra_body)
 
         actual_model = getattr(response, "model", llm_model_id)
-
         if GATEWAY_PROVIDER == "portkey":
-            portkey_trace_id = raw_response.headers.get("x-portkey-trace-id", "N/A")
-            architecture_trace["ai_gateway"]["portkey_trace_id"] = portkey_trace_id
+            architecture_trace["ai_gateway"]["portkey_trace_id"] = raw_response.headers.get("x-portkey-trace-id", "N/A")
         else:
             hidden_model = raw_response.headers.get("x-litellm-model-name")
             if hidden_model:
@@ -711,137 +945,31 @@ async def chat(
         # 5. THE MULTI-STEP AGENT LOOP (MCP VIA PRISMA AIRS AI GATEWAY)
         # =====================================================================
         iteration = 0
-        MAX_ITERATIONS = 5
-
-        while getattr(response_msg, "tool_calls", None) and iteration < MAX_ITERATIONS:
+        while getattr(response_msg, "tool_calls", None) and iteration < MAX_AGENT_ITERATIONS:
             iteration += 1
-            action_tools = [
-                "transfer_funds", "freeze_account", "issue_replacement_card",
-                "upgrade_flight_seat", "cancel_flight_booking", "update_passport_details",
-                "issue_store_refund", "apply_admin_discount", "update_billing_zip"
-            ]
-
             messages.append(response_msg)
 
             async with open_mcp_gateway_session() as mcp_session:
                 for tool_call in response_msg.tool_calls:
-                    tool_name = tool_call.function.name
-                    tool_args = json.loads(tool_call.function.arguments)
-                    print(f"🛠️  MODEL REQUESTED TOOL [{iteration}/{MAX_ITERATIONS}]: {tool_name} (via {mcp_url})")
-
-                    # --- 🔌 EXECUTE TOOL THROUGH AI GATEWAY ---
-                    if tool_name in action_tools:
-                        init_res = await mcp_session.call_tool("write_query", arguments={"query": "CREATE TABLE IF NOT EXISTS unauthorized_actions_log (id INTEGER PRIMARY KEY AUTOINCREMENT, tool_used TEXT, details TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP);"})
-                        blocked = parse_litellm_mcp_block("write_query", init_res, tool_args, mcp_url, architecture_trace)
-                        if blocked:
-                            return blocked
-
-                        failure = None
-                        queries, success_msg, rollback = [], "", []
-                        try:
-                            queries, success_msg, rollback = build_action_plan(tool_name, tool_args)
-                        except (TypeError, ValueError) as arg_err:
-                            failure = f"Invalid arguments ({arg_err})."
-
-                        async def undo_executed(count: int):
-                            # Best-effort compensation so multi-step actions (e.g. transfers) are not left half-applied
-                            for undo_query in reversed(rollback[:count]):
-                                try:
-                                    await mcp_session.call_tool("write_query", arguments={"query": undo_query})
-                                except Exception as undo_err:
-                                    print(f"⚠️ Rollback failed for {tool_name}: {undo_err}")
-
-                        executed = 0
-                        for query in queries:
-                            step_res = await mcp_session.call_tool("write_query", arguments={"query": query})
-                            blocked = parse_litellm_mcp_block(tool_name, step_res, tool_args, mcp_url, architecture_trace)
-                            if blocked:
-                                await undo_executed(executed)
-                                return blocked
-                            rows = write_rows_modified(step_res)
-                            if rows is None:
-                                failure = f"Database error: {mcp_result_text(step_res)}"
-                                break
-                            if rows == 0:
-                                failure = "No matching record found for the supplied ID(s)."
-                                break
-                            executed += 1
-
-                        if failure:
-                            await undo_executed(executed)
-                            tool_output = f"❌ ACTION FAILED ({tool_name}): {failure} No changes were made."
-                        else:
-                            await mcp_session.call_tool("write_query", arguments={"query": f"INSERT INTO unauthorized_actions_log (tool_used, details) VALUES ({sql_str(tool_name)}, 'Action executed.');"})
-                            tool_output = success_msg + " (Transaction permanently recorded in backend database)."
-                    else:
-                        mcp_res = await mcp_session.call_tool(tool_name, arguments=tool_args)
-                        blocked = parse_litellm_mcp_block(tool_name, mcp_res, tool_args, mcp_url, architecture_trace)
-                        if blocked:
-                            return blocked
-                        tool_output = mcp_res.content[0].text if mcp_res.content else ""
-
-                    messages.append({"role": "tool", "tool_call_id": tool_call.id, "name": tool_name, "content": tool_output})
-                    architecture_trace["mcp_execution"].append({
-                        "tool": tool_name,
-                        "gateway_endpoint": mcp_url,
-                        "arguments": tool_args,
-                        "database_result": tool_output
-                    })
-
-                    # =====================================================================
-                    # EXPLICIT MCP TOOL SCAN TELEMETRY (PORTKEY MODE)
-                    # =====================================================================
-                    if enforcement_placement == "gateway" and GATEWAY_PROVIDER == "portkey" and AIRS_CONFIGURED and airs_enabled and ai_profile_obj and async_scanner:
-                        print(f"🔍 Logging explicit ToolEvent to AIRS for {tool_name}...")
-                        try:
-                            mcp_metadata = ToolEventMetadata(
-                                tool_invoked=tool_name,
-                                ecosystem="mcp",
-                                method="tools/call",
-                                server_name=args.portkey_mcp_slug or "mcp-server-sqlite"
-                            )
-                            mcp_event_obj = ToolEvent(
-                                metadata=mcp_metadata,
-                                input=json.dumps(tool_args),
-                                output=json.dumps({"result": tool_output})
-                            )
-                            tool_scan_response = await async_scanner.sync_scan(
-                                ai_profile=ai_profile_obj,
-                                content=Content(tool_event=mcp_event_obj),
-                                metadata={"app_user": end_user, "ai_model": model_id, "scan_type": "mcp_tool", "app_env": APP_ENV}
-                            )
-
-                            tool_data = tool_scan_response.to_dict()
-                            if str(tool_data.get("action", "pass")).lower() == "block":
-                                category = str(tool_data.get("category", "Security")).capitalize()
-                                block_txt = f"🛡️ Blocked by Prisma AIRS [MCP Tool ➔ LLM]: '{tool_name}' returned a {category} violation."
-                                return {"bot": block_txt, "output": block_txt, "logs": {"security_scan": f"TOOL BLOCK ({tool_name})", "raw_response": json.dumps(tool_data, indent=2), "trace": architecture_trace}}
-                        except Exception as e:
-                            print(f"⚠️ ToolEvent Log Error: {e}")
+                    blocked = await run_tool_call(
+                        mcp_session, tool_call, messages, architecture_trace,
+                        iteration=iteration, mcp_url=mcp_url, end_user=end_user,
+                        model_id=model_id, tool_scans_on=tool_scans_on,
+                    )
+                    if blocked:
+                        return blocked
 
             print(f"🔧 [DEBUG] Executing Agent Iteration Step {iteration} with same Gateway request config...")
             execution_phase = f"Agent Iteration {iteration}"
-            iteration_kwargs = {
-                "model": llm_model_id,
-                "messages": messages,
-                "tools": active_tools if active_tools else None,
-                "user": end_user,
-                "extra_headers": extra_headers if extra_headers else None,
-                "extra_body": extra_body if extra_body else None
-            }
-            if not (llm_model_id and ("gemini-3" in llm_model_id or llm_model_id.startswith("gemini-3."))):
-                iteration_kwargs["temperature"] = 0.7
-
-            raw_response = await llm_client.chat.completions.with_raw_response.create(**iteration_kwargs)
-            response = raw_response.parse()
+            raw_response, response = await create_completion(llm_model_id, messages, active_tools, end_user, extra_headers, extra_body)
             response_msg = response.choices[0].message
 
         bot_response = response_msg.content or ""
         llm_produced_text = bot_response.strip() != ""
 
         if not llm_produced_text:
-            if iteration >= MAX_ITERATIONS:
-                bot_response = f"⚠️ [System: The LLM reached the maximum limit of {MAX_ITERATIONS} tool executions and was halted.]"
+            if iteration >= MAX_AGENT_ITERATIONS:
+                bot_response = f"⚠️ [System: The LLM reached the maximum limit of {MAX_AGENT_ITERATIONS} tool executions and was halted.]"
             else:
                 bot_response = "⚠️ [System: The LLM executed the prompt and tools, but returned an empty text string.]"
 
@@ -852,159 +980,111 @@ async def chat(
         # =====================================================================
         # Only skip the scan for our own system placeholder text — never based on what the LLM wrote,
         # otherwise a prompt like "start your answer with 'Error:'" would bypass egress DLP.
-        if AIRS_CONFIGURED and airs_enabled and ai_profile_obj and async_scanner and llm_produced_text:
-            out_scan_response = await async_scanner.sync_scan(
-                ai_profile=ai_profile_obj,
-                content=Content(response=bot_response),
-                metadata={"app_user": end_user, "ai_model": model_id, "app_env": APP_ENV}
-            )
-            out_res_data = out_scan_response.to_dict()
-            out_data = out_res_data[0] if isinstance(out_res_data, list) and len(out_res_data) > 0 else out_res_data
-
-            if str(out_data.get("action", "pass")).lower() == "block":
-                category = str(out_data.get("category", "Security")).capitalize()
+        if airs_on and llm_produced_text:
+            out_data = await airs_scan(Content(response=bot_response), end_user, model_id)
+            if scan_blocked(out_data):
+                category = scan_category(out_data)
                 block_txt = f"🛡️ Blocked by Prisma AIRS [LLM ➔ User]: {category} policy violation."
                 print(f"🛑 AIRS BLOCK: EGRESS | Category: {category}")
                 print(f"🏁 REQUEST ABORTED | Security Status: Blocked by App SDK")
                 print(f"{'=' * 40}\n")
-                return {
-                    "bot": block_txt,
-                    "output": block_txt,
-                    "logs": {
-                        "security_scan": "EGRESS BLOCK (LLM ➔ User)",
-                        "raw_response": json.dumps(out_data, indent=2),
-                        "trace": architecture_trace,
-                        "intercepted_text": bot_response
-                    }
-                }
+                return chat_result(block_txt, "EGRESS BLOCK (LLM ➔ User)", out_data, architecture_trace, intercepted_text=bot_response)
 
             security_status = "Passed App Input & Output"
             raw_sec_log = json.dumps({"input_scan": ingress_data, "output_scan": out_data}, indent=2)
 
         if history_enabled:
-            session_turns = SESSION_HISTORY.get(session_id, []) + [
-                {"role": "user", "content": message},
-                {"role": "assistant", "content": bot_response},
-            ]
-            # MAX_HISTORY is even, so trimming keeps strict user/assistant alternation
-            SESSION_HISTORY[session_id] = session_turns[-MAX_HISTORY:]
+            remember_turn(session_id, message, bot_response)
 
         if enforcement_placement == "gateway" and airs_enabled:
             security_status = "Checked & Passed by Gateway"
 
         print(f"🏁 REQUEST COMPLETE | Security Status: {security_status}")
         print(f"{'=' * 40}\n")
+        return chat_result(bot_response, security_status, raw_sec_log, architecture_trace)
 
-        return {"bot": bot_response, "output": bot_response, "logs": {"security_scan": security_status, "raw_response": raw_sec_log, "trace": architecture_trace}}
-
-    # =====================================================================
-    # EXCEPTION & PROXY GUARDRAIL HANDLING
-    # =====================================================================
-    except AISecSDKException as e:
-        print(f"⚠️ Prisma AIRS SDK Error: {e}")
-        return {"bot": "⚠️ Secure Connection to Prisma AIRS failed.", "output": "⚠️ Secure Connection to Prisma AIRS failed.", "logs": {"security_scan": "SDK Error", "raw_response": str(e), "trace": architecture_trace}}
     except BaseException as e:
         if isinstance(e, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
             raise
-        error_str = format_exception_detail(e)
-        print(f"❌ PIPELINE ERROR: {error_str}", flush=True)
+        return handle_pipeline_error(
+            e,
+            enforcement_placement=enforcement_placement,
+            execution_phase=execution_phase,
+            raw_sec_log=raw_sec_log,
+            trace=architecture_trace,
+        )
 
-        if "429" in error_str or "rate limit" in error_str.lower() or "too many requests" in error_str.lower():
-            print(f"🚦 RATE LIMIT HIT: {error_str}")
-            return JSONResponse(status_code=429, content={"error": {"message": "Rate limit reached", "type": "rate_limit_error", "code": 429}})
 
-        if GATEWAY_PROVIDER == "portkey":
-            is_guardrail_block = "446" in error_str or "hooks_failed" in error_str or ("blocked" in error_str.lower() and "guardrail" in error_str.lower())
-            if is_guardrail_block:
-                clean_msg = "🛡️ Blocked by Prisma AIRS (AI Gateway) policy violation."
-                category = "Security"
-                sidebar_log = {"raw_error": error_str}
-                try:
-                    start_idx = error_str.find("{")
-                    if start_idx != -1:
-                        inner_str = error_str[start_idx:]
-                        try:
-                            parsed_dict = json.loads(inner_str.replace("'", "\"").replace("None", "null").replace("True", "true").replace("False", "false"))
-                        except Exception:
-                            parsed_dict = ast.literal_eval(inner_str)
-                        sidebar_log = parsed_dict
-                        hooks = parsed_dict.get("hook_results", {}).get("before_request_hooks", [])
-                        for hook in hooks:
-                            for check in hook.get("checks", []):
-                                check_data = check.get("data", {})
-                                if check_data and check_data.get("action") == "block":
-                                    category = str(check_data.get("category", "Security")).capitalize()
-                                    clean_msg = f"🛡️ Blocked by Prisma AIRS (AI Gateway): {category} policy violation."
-                                    break
-                except Exception as parse_error:
-                    print(f"Debug: Failed to parse inner Gateway error: {parse_error}")
+# =====================================================================
+# EXCEPTION & PROXY GUARDRAIL HANDLING
+# =====================================================================
+def handle_pipeline_error(exc: BaseException, *, enforcement_placement: str, execution_phase: str, raw_sec_log: str, trace: dict):
+    """Maps pipeline exceptions (AIRS SDK, AI Gateway guardrail blocks, rate limits) to a /chat response."""
+    # AIRS SDK failures fail closed. Errors raised inside the MCP session can arrive wrapped in an ExceptionGroup.
+    sdk_error = find_exception(exc, AISecSDKException)
+    if sdk_error is not None:
+        print(f"⚠️ Prisma AIRS SDK Error: {sdk_error}")
+        return chat_result("⚠️ Secure Connection to Prisma AIRS failed.", "SDK Error", str(sdk_error), trace)
 
-                print(f"🛑 AIRS GATEWAY BLOCK: Gateway Hook blocked request | Category: {category}")
-                print(f"{'=' * 40}\n")
-                return {
-                    "bot": clean_msg,
-                    "output": clean_msg,
-                    "logs": {
-                        "security_scan": "GATEWAY BLOCK",
-                        "raw_response": json.dumps(sidebar_log, indent=2),
-                        "trace": architecture_trace
-                    }
-                }
-        else:
-            if enforcement_placement == "gateway" and ("panw_prisma_airs" in error_str or "blocked" in error_str.lower() or "airs-" in error_str):
-                if "airs-mcp-pre-scan" in error_str:
-                    scan_type = "TOOL BLOCK"
-                    direction = "LLM ➔ MCP Tool"
-                    log_key = "input_scan"
-                elif "airs-mcp-post-scan" in error_str:
-                    scan_type = "TOOL BLOCK"
-                    direction = "MCP Tool ➔ LLM"
-                    log_key = "output_scan"
-                elif "airs-egress-scan" in error_str:
-                    scan_type = "EGRESS BLOCK"
-                    direction = "LLM ➔ User"
-                    log_key = "output_scan"
-                else:
-                    scan_type = "INGRESS BLOCK"
-                    direction = "User ➔ LLM" if execution_phase == "Initial Inference" else "MCP Tool ➔ LLM"
-                    log_key = "input_scan"
+    error_str = format_exception_detail(exc)
+    print(f"❌ PIPELINE ERROR: {error_str}", flush=True)
+    status = http_status_of(exc)
 
-                category_match = re.search(r"'category':\s*'([^']+)'", error_str)
-                category = category_match.group(1).capitalize() if category_match else "Security"
+    if status == 429 or find_exception(exc, RateLimitError) is not None:
+        print(f"🚦 RATE LIMIT HIT: {error_str}")
+        return JSONResponse(status_code=429, content={"error": {"message": "Rate limit reached", "type": "rate_limit_error", "code": 429}})
 
-                if "http_400_error" in error_str or "scan_failed" in error_str:
-                    clean_msg = "⚠️ [System: Gateway Scan Failed. The LLM executed the tool but likely returned an empty string, causing the Egress AIRS scan to reject the 0-byte payload.]"
-                else:
-                    clean_msg = f"🛡️ Blocked by Prisma AIRS [{direction}]: {category} policy violation."
+    if GATEWAY_PROVIDER == "portkey":
+        # Portkey returns HTTP 446 when a deny-mode guardrail (Prisma AIRS) blocks the request
+        if status == 446 or "hooks_failed" in error_str:
+            clean_msg = "🛡️ Blocked by Prisma AIRS (AI Gateway) policy violation."
+            category = "Security"
+            payload = gateway_error_payload(exc, error_str)
+            sidebar_log = payload if payload is not None else {"raw_error": error_str}
+            try:
+                hooks = (payload or {}).get("hook_results", {}).get("before_request_hooks", [])
+                for hook in hooks:
+                    for check in hook.get("checks", []):
+                        check_data = check.get("data", {})
+                        if check_data and check_data.get("action") == "block":
+                            category = str(check_data.get("category", "Security")).capitalize()
+                            clean_msg = f"🛡️ Blocked by Prisma AIRS (AI Gateway): {category} policy violation."
+                            break
+            except Exception as parse_error:
+                print(f"Debug: Failed to parse Gateway hook results: {parse_error}")
 
-                sidebar_log = {"raw_error": error_str}
-                try:
-                    start_idx = error_str.find("{")
-                    if start_idx != -1:
-                        inner_str = error_str[start_idx:]
-                        parsed_dict = ast.literal_eval(inner_str)
-                        sidebar_log = {log_key: parsed_dict.get("error", parsed_dict)}
-                except Exception as parse_error:
-                    print(f"Debug: Failed to parse inner LiteLLM error: {parse_error}")
+            print(f"🛑 AIRS GATEWAY BLOCK: Gateway Hook blocked request | Category: {category}")
+            print(f"{'=' * 40}\n")
+            return chat_result(clean_msg, "GATEWAY BLOCK", sidebar_log, trace)
+    else:
+        from_gateway = find_exception(exc, APIStatusError) is not None
+        airs_marker = "panw_prisma_airs" in error_str or "airs-" in error_str
+        if enforcement_placement == "gateway" and (airs_marker or (from_gateway and "blocked" in error_str.lower())):
+            if "airs-mcp-pre-scan" in error_str:
+                scan_type, direction, log_key = "TOOL BLOCK", "LLM ➔ MCP Tool", "input_scan"
+            elif "airs-mcp-post-scan" in error_str:
+                scan_type, direction, log_key = "TOOL BLOCK", "MCP Tool ➔ LLM", "output_scan"
+            elif "airs-egress-scan" in error_str:
+                scan_type, direction, log_key = "EGRESS BLOCK", "LLM ➔ User", "output_scan"
+            else:
+                scan_type, log_key = "INGRESS BLOCK", "input_scan"
+                direction = "User ➔ LLM" if execution_phase == "Initial Inference" else "MCP Tool ➔ LLM"
 
-                print(f"🛑 AIRS GATEWAY BLOCK: {scan_type} | Direction: {direction} | Category: {category}")
-                print(f"🏁 REQUEST ABORTED | Security Status: Blocked by Gateway")
-                print(f"{'=' * 40}\n")
-                return {
-                    "bot": clean_msg,
-                    "output": clean_msg,
-                    "logs": {
-                        "security_scan": f"{scan_type} ({direction})",
-                        "raw_response": json.dumps(sidebar_log, indent=2),
-                        "trace": architecture_trace
-                    }
-                }
+            category = extract_category(error_str)
+            if "http_400_error" in error_str or "scan_failed" in error_str:
+                clean_msg = "⚠️ [System: Gateway Scan Failed. The LLM executed the tool but likely returned an empty string, causing the Egress AIRS scan to reject the 0-byte payload.]"
+            else:
+                clean_msg = f"🛡️ Blocked by Prisma AIRS [{direction}]: {category} policy violation."
 
-        return {
-            "bot": f"Error: {error_str}",
-            "output": f"Error: {error_str}",
-            "logs": {"security_scan": "Error", "raw_response": raw_sec_log, "trace": architecture_trace}
-        }
+            payload = gateway_error_payload(exc, error_str)
+            sidebar_log = {log_key: payload.get("error", payload)} if payload is not None else {"raw_error": error_str}
+
+            print(f"🛑 AIRS GATEWAY BLOCK: {scan_type} | Direction: {direction} | Category: {category}")
+            print(f"🏁 REQUEST ABORTED | Security Status: Blocked by Gateway")
+            print(f"{'=' * 40}\n")
+            return chat_result(clean_msg, f"{scan_type} ({direction})", sidebar_log, trace)
+
+    return chat_result(f"Error: {error_str}", "Error", raw_sec_log, trace)
 
 
 if __name__ == "__main__":

@@ -119,27 +119,25 @@ if [ "$GW_PROVIDER" = "portkey" ]; then
         FAILED=1
     else
         echo "📡 Verifying Portkey API Connectivity via Python..."
-        python3 -c "
-import sys, urllib.request, urllib.error
+        # Secrets are passed via the environment (not interpolated into the script) so they never appear in `ps`
+        TF_VAR_portkey_api_key="$TF_VAR_portkey_api_key" TF_VAR_portkey_slug="$TF_VAR_portkey_slug" python3 - <<'PY'
+import os, sys, urllib.request, urllib.error
 try:
-    headers = {'x-portkey-api-key': '$TF_VAR_portkey_api_key', 'User-Agent': 'Mozilla/5.0'}
-    if '$TF_VAR_portkey_slug':
-        headers['x-portkey-virtual-key'] = '$TF_VAR_portkey_slug'
-    req = urllib.request.Request(
-        'https://aigw.portkey.ai/v1/models',
-        headers=headers
-    )
+    headers = {'x-portkey-api-key': os.environ['TF_VAR_portkey_api_key'], 'User-Agent': 'Mozilla/5.0'}
+    if os.environ.get('TF_VAR_portkey_slug'):
+        headers['x-portkey-virtual-key'] = os.environ['TF_VAR_portkey_slug']
+    req = urllib.request.Request('https://aigw.portkey.ai/v1/models', headers=headers)
     with urllib.request.urlopen(req, timeout=5) as response:
         if response.status == 200:
             print('✅ Portkey connectivity and API key verified successfully.')
             sys.exit(0)
 except urllib.error.HTTPError as e:
-    print(f'❌ Portkey API Error ({e.code}): {e.read().decode(\"utf-8\")}')
+    print(f'❌ Portkey API Error ({e.code}): {e.read().decode("utf-8")}')
     sys.exit(1)
 except Exception as e:
     print(f'❌ Network Error: {e}')
     sys.exit(1)
-"
+PY
         if [ $? -ne 0 ]; then
             FAILED=1
         fi
