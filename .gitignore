@@ -8,3 +8,12 @@ env/
 # OS Files
 .DS_Store
 Thumbs.db
+
+# Terraform (state contains every secret; .pem is the generated AWS SSH key)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+crash.log
+*.pem

@@ -21,12 +21,11 @@ variable "gateway_provider" {
   description = "AI Gateway Provider (portkey or litellm)"
   type        = string
   default     = "portkey"
-}
 
-variable "enable_local_llm" {
-  description = "If true, deploys an N1 instance with a T4 GPU and installs Ollama/Llama3."
-  type        = bool
-  default     = false
+  validation {
+    condition     = contains(["portkey", "litellm"], var.gateway_provider)
+    error_message = "gateway_provider must be exactly \"portkey\" or \"litellm\" (lowercase)."
+  }
 }
 
 variable "airs_key" {
@@ -53,6 +52,12 @@ variable "gcp_region" {
   description = "The GCP Region for Vertex AI"
   type        = string
   default     = "us-central1"
+}
+
+variable "gcp_zone" {
+  description = "Optional zone override. If empty, uses <region>-a when it exists, otherwise the first zone in the region."
+  type        = string
+  default     = ""
 }
 
 variable "gcp_vpc_name" {

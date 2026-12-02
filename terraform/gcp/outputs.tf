@@ -40,10 +40,12 @@ output "deployment_summary" {
   4. Agent traffic path:
      App VM -> https://mcp-aigw.portkey.ai/${var.portkey_mcp_slug}/mcp -> MCP VM
 
-  🛡️ Security Notice      : App VM firewall is restricted to ${local.my_auto_subnet}
-                            and Prisma AIRS nodes. MCP VM port ${var.mcp_port} is restricted
-                            to Prisma AIRS nodes, VPC CIDR (${var.gcp_subnet_cidr}),
-                            and ${local.my_auto_subnet}, plus Bearer token auth.
+  🛡️ Security Notice      : App VM port 8000 is restricted to ${local.my_auto_subnet}
+                            and Prisma AIRS nodes. SSH on both VMs is restricted to
+                            ${local.my_auto_subnet}. MCP VM port ${var.mcp_port} is open to
+                            ${join(", ", distinct(concat(var.mcp_allowed_cidrs, [var.gcp_subnet_cidr])))}
+                            and protected only by Bearer token auth over plain HTTP.
+                            (Narrow it with TF_VAR_mcp_allowed_cidrs.)
 
   ⏳ Readiness Note       : Allow ~5 minutes for startup scripts to complete.
   EOT

@@ -17,12 +17,6 @@ variable "prisma_airs_ips" {
   ]
 }
 
-variable "enable_local_llm" {
-  description = "If true, deploys an instance with a T4 GPU and installs Ollama/Llama3."
-  type        = bool
-  default     = false
-}
-
 variable "airs_key" {
   description = "Prisma AIRS API Key (Passed via TF_VAR_airs_key)"
   type        = string
@@ -85,6 +79,11 @@ variable "gateway_provider" {
   description = "AI Gateway Provider (portkey or litellm)"
   type        = string
   default     = "portkey"
+
+  validation {
+    condition     = contains(["portkey", "litellm"], var.gateway_provider)
+    error_message = "gateway_provider must be exactly \"portkey\" or \"litellm\" (lowercase)."
+  }
 }
 
 variable "portkey_api_key" {

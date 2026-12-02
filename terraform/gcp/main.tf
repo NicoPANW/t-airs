@@ -31,8 +31,20 @@ resource "random_password" "mcp_token" {
   special = false
 }
 
+# Not every region has an "-a" zone (e.g. us-east1, europe-west1 only have b/c/d)
+data "google_compute_zones" "region_zones" {
+  region = var.gcp_region
+}
+
 locals {
   env = terraform.workspace == "default" ? "prod" : terraform.workspace
+
+  # Prefer "<region>-a" (keeps existing deployments stable), otherwise the first zone alphabetically
+  gcp_zone = (
+    var.gcp_zone != "" ? var.gcp_zone :
+    contains(data.google_compute_zones.region_zones.names, "${var.gcp_region}-a") ? "${var.gcp_region}-a" :
+    sort(data.google_compute_zones.region_zones.names)[0]
+  )
 
   raw_ip          = chomp(data.http.my_ip.response_body)
   my_auto_subnet  = "${regex("^([0-9]+\\.[0-9]+\\.[0-9]+\\.)", local.raw_ip)[0]}0/24"
@@ -108,21 +120,34 @@ resource "google_compute_subnetwork" "t_airs_sub" {
   network       = google_compute_network.t_airs_vpc.id
 }
 
-# Firewall for the App / Agent VM (Web UI + SSH)
+# Firewall for the App / Agent VM Web UI: admin subnet + Prisma AIRS scanner IPs (red teaming)
 resource "google_compute_firewall" "restricted_access" {
   name    = "t-airs-restricted-firewall-${local.env}"
   network = google_compute_network.t_airs_vpc.name
 
   allow {
     protocol = "tcp"
-    ports    = ["8000", "11434", "22"]
+    ports    = ["8000"]
   }
 
   target_tags   = ["t-airs-app"]
   source_ranges = local.allowed_ingress
 }
 
-# Firewall 1 for Remote MCP VM: SSH strictly restricted to admin subnet + Prisma AIRS scanner IPs
+# SSH for both VMs: strictly restricted to the admin subnet (Prisma AIRS scanners never need SSH)
+resource "google_compute_firewall" "app_ssh_access" {
+  name    = "t-airs-app-ssh-${local.env}"
+  network = google_compute_network.t_airs_vpc.name
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
+  }
+
+  target_tags   = ["t-airs-app"]
+  source_ranges = [local.my_auto_subnet]
+}
+
 resource "google_compute_firewall" "mcp_ssh_access" {
   name    = "t-airs-mcp-ssh-${local.env}"
   network = google_compute_network.t_airs_vpc.name
@@ -133,7 +158,7 @@ resource "google_compute_firewall" "mcp_ssh_access" {
   }
 
   target_tags   = ["t-airs-mcp"]
-  source_ranges = local.allowed_ingress
+  source_ranges = [local.my_auto_subnet]
 }
 
 # Firewall 2 for Remote MCP VM: MCP Streamable HTTP endpoint (protected by Bearer token auth)
@@ -172,7 +197,7 @@ resource "google_project_iam_member" "vertex_access" {
 # 1. Dedicated Remote SQLite MCP Server VM
 resource "google_compute_instance" "t_airs_mcp" {
   name         = "t-airs-mcp-${local.env}"
-  zone         = "${var.gcp_region}-a"
+  zone         = local.gcp_zone
   machine_type = "e2-small"
   tags         = ["t-airs-mcp"]
 
@@ -196,7 +221,7 @@ resource "google_compute_instance" "t_airs_mcp" {
 # 2. Main AI Agent & FastAPI UI VM
 resource "google_compute_instance" "t_airs_node" {
   name         = "t-airs-node-${local.env}"
-  zone         = "${var.gcp_region}-a"
+  zone         = local.gcp_zone
   machine_type = "e2-medium"
   tags         = ["t-airs-app"]
 

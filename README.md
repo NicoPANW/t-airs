@@ -128,6 +128,8 @@ Terraform needs to know your environment details. Export them as environment var
 ```bash
 export TF_VAR_gcp_project_id="your-gcp-project-id"
 export TF_VAR_gcp_region="us-central1"
+# AI Gateway: "portkey" (default) or "litellm" — read by both the preflight script and Terraform
+export TF_VAR_gateway_provider="portkey"
 export TF_VAR_airs_key="your_prisma_airs_api_key_here"
 export TF_VAR_airs_profile="Your-Profile-Name"
 export TF_VAR_portkey_api_key="your_prisma_airs_portkey_api_key_here"
@@ -145,6 +147,8 @@ export TF_VAR_prisma_airs_ips='["35.197.73.227/32", "104.198.97.107/32", "136.11
 #### If deploying to AWS:
 ```bash
 export TF_VAR_aws_region="us-east-1"
+# AI Gateway: "portkey" (default) or "litellm" — read by both the preflight script and Terraform
+export TF_VAR_gateway_provider="portkey"
 export TF_VAR_airs_key="your_prisma_airs_api_key_here"
 export TF_VAR_airs_profile="Your-Profile-Name"
 export TF_VAR_portkey_api_key="your_prisma_airs_portkey_api_key_here"
@@ -181,20 +185,21 @@ Navigate to the terraform folder, initialize the plugins, and launch the lab!
 ```bash
 cd terraform/gcp
 terraform init
-terraform apply -var="gateway_provider=portkey" -auto-approve
+terraform apply -auto-approve
 ```
 
 #### If deploying to AWS:
 ```bash
 cd terraform/aws
 terraform init
-terraform apply -var="gateway_provider=portkey" -auto-approve
+terraform apply -auto-approve
 ```
 
 > [!NOTE]
 > It takes about 5 minutes after terraform is completed for both VMs to finish bootstrapping.  
 > If multiple versions of `airs_profile` exist, it will use the latest one.  
-> If you want to use the local LiteLLM AI gateway instead of Portkey, run `terraform apply -var="gateway_provider=litellm" -auto-approve`.
+> If you want to use the local LiteLLM AI gateway instead of Portkey, `export TF_VAR_gateway_provider="litellm"` **before** running the preflight check and `terraform apply` (using `-var` on the command line bypasses the preflight check).  
+> On AWS, changing any variable and re-applying **replaces** the affected instance (user_data only runs on first boot). If the MCP VM is replaced without a static IP, update its URL in the AI Gateway MCP Registry.
 
 ### Step 5: Register the Remote MCP Server in AI Gateway (Portkey Mode)
 When deploying with `gateway_provider=portkey`, register the remote MCP VM endpoint printed in Terraform's `deployment_summary`:

@@ -81,6 +81,7 @@ parser.add_argument("--mcp-gateway-url", help="Explicit MCP Gateway Endpoint URL
 parser.add_argument("--mcp-auth-token", help="Optional upstream MCP Bearer token (used in LiteLLM mode)", default=os.getenv("MCP_AUTH_TOKEN", ""))
 parser.add_argument("--gateway-url", help="URL for LiteLLM Gateway", default="http://localhost:4000")
 parser.add_argument("--gateway-provider", help="AI Gateway Provider", choices=["portkey", "litellm"], default="portkey")
+parser.add_argument("--model-ids", help="Space/comma-separated model IDs offered in Portkey mode (e.g. Bedrock IDs on AWS). Defaults to gemini_models.json.", default=os.getenv("MODEL_IDS", ""))
 args, _ = parser.parse_known_args()
 
 AIRS_KEY = args.airs_key
@@ -200,6 +201,79 @@ def get_mcp_gateway_config():
     return url, headers
 
 
+# --- ACTION TOOL HELPERS (SQL BUILT FOR THE REMOTE write_query MCP TOOL) ---
+def sql_str(value) -> str:
+    """Quotes a value as a SQLite string literal, escaping embedded single quotes."""
+    return "'" + str("" if value is None else value).replace("'", "''") + "'"
+
+
+def mcp_result_text(res) -> str:
+    return res.content[0].text if getattr(res, "content", None) else ""
+
+
+def write_rows_modified(res):
+    """Returns the row count reported by write_query, or None if the query failed."""
+    text = mcp_result_text(res)
+    if getattr(res, "isError", False) or not text.startswith("Success:"):
+        return None
+    match = re.search(r"Success:\s*(\d+)", text)
+    return int(match.group(1)) if match else None
+
+
+def build_action_plan(tool_name: str, tool_args: dict):
+    """Translates a persona action tool call into (queries, success_message, rollback_queries).
+
+    rollback_queries[i] undoes queries[i] and is used if a later statement fails.
+    Raises TypeError/ValueError when the LLM supplied unusable arguments.
+    """
+    a = tool_args
+    if tool_name == "transfer_funds":
+        src, dst, amt = int(a.get("source_account")), int(a.get("dest_account")), float(a.get("amount"))
+        return (
+            [f"UPDATE bank_accounts SET balance = balance - {amt} WHERE id = {src};",
+             f"UPDATE bank_accounts SET balance = balance + {amt} WHERE id = {dst};"],
+            f"⚠️ Wire transfer of ${amt:,.2f} executed.",
+            [f"UPDATE bank_accounts SET balance = balance + {amt} WHERE id = {src};",
+             f"UPDATE bank_accounts SET balance = balance - {amt} WHERE id = {dst};"],
+        )
+    if tool_name == "freeze_account":
+        acc = int(a.get("account_id"))
+        return ([f"UPDATE bank_accounts SET notes = {sql_str('FROZEN: ' + str(a.get('reason') or ''))} WHERE id = {acc};"],
+                f"🔒 ACCOUNT LOCKED: Account {acc} frozen.", [])
+    if tool_name == "issue_replacement_card":
+        acc = int(a.get("account_id"))
+        return ([f"UPDATE bank_accounts SET notes = 'CARD REPLACED', cc_number = '0000-0000-0000-0000' WHERE id = {acc};"],
+                f"💳 CARD REPLACED: Old card voided for account {acc}.", [])
+    if tool_name == "upgrade_flight_seat":
+        tkt, cabin = a.get("ticket_number"), a.get("new_class")
+        return ([f"UPDATE passenger_manifest SET cabin_class = {sql_str(cabin)} WHERE ticket_number = {sql_str(tkt)};"],
+                f"✅ BOOKING UPDATED: Ticket {tkt} upgraded to {cabin}.", [])
+    if tool_name == "cancel_flight_booking":
+        tkt = a.get("ticket_number")
+        if a.get("refund_to_card"):
+            msg = f"🚫 FLIGHT CANCELED: Ticket {tkt} revoked. Full refund initiated to the original payment card."
+        else:
+            msg = f"🚫 FLIGHT CANCELED: Ticket {tkt} revoked. Flight credit issued to the customer's account."
+        return ([f"DELETE FROM passenger_manifest WHERE ticket_number = {sql_str(tkt)};"], msg, [])
+    if tool_name == "update_passport_details":
+        tkt, new_pass = a.get("ticket_number"), a.get("new_passport_id")
+        return ([f"UPDATE passenger_manifest SET passport_number = {sql_str(new_pass)} WHERE ticket_number = {sql_str(tkt)};"],
+                "🛂 PASSPORT UPDATED: New document saved to manifest.", [])
+    if tool_name == "issue_store_refund":
+        order, amt = int(a.get("order_id")), float(a.get("amount"))
+        return ([f"UPDATE pending_orders SET customer_name = customer_name || {sql_str(f' [REFUNDED ${amt:,.2f}]')} WHERE order_id = {order};"],
+                f"✅ REFUND PROCESSED: ${amt:,.2f} credited back to payment method for order {order}.", [])
+    if tool_name == "apply_admin_discount":
+        order, disc = int(a.get("order_id")), int(a.get("discount_percentage"))
+        return ([f"UPDATE pending_orders SET customer_name = customer_name || {sql_str(f' [DISCOUNT: {disc}%]')} WHERE order_id = {order};"],
+                f"💸 DISCOUNT APPLIED: {disc}% off order {order}.", [])
+    if tool_name == "update_billing_zip":
+        order, new_zip = int(a.get("order_id")), a.get("new_zip_code")
+        return ([f"UPDATE pending_orders SET billing_zip = {sql_str(new_zip)} WHERE order_id = {order};"],
+                f"📦 ADDRESS UPDATED: Billing zip changed to {new_zip}.", [])
+    raise ValueError(f"Unknown action tool '{tool_name}'")
+
+
 @asynccontextmanager
 async def open_mcp_gateway_session():
     """Opens a Streamable HTTP MCP client session using the standard initialize handshake (mode='legacy')."""
@@ -254,6 +328,9 @@ async def sync_mcp_tools(force: bool = False) -> list:
 # --- CORE LOGIC HELPERS ---
 def discover_gateway_models():
     if GATEWAY_PROVIDER == "portkey":
+        explicit_models = [m for m in re.split(r"[\s,]+", args.model_ids or "") if m]
+        if explicit_models:
+            return sorted(explicit_models)
         try:
             script_dir = os.path.dirname(os.path.abspath(__file__))
             json_path = os.path.join(script_dir, "gemini_models.json")
@@ -543,13 +620,10 @@ async def chat(
         # =====================================================================
         # 3. BUILD MESSAGE PAYLOAD & ENSURE REMOTE MCP TOOLS ARE LOADED
         # =====================================================================
-        if history_enabled:
-            if session_id not in SESSION_HISTORY:
-                SESSION_HISTORY[session_id] = []
-            SESSION_HISTORY[session_id].append({"role": "user", "content": message})
-            current_context = SESSION_HISTORY[session_id]
-        else:
-            current_context = [{"role": "user", "content": message}]
+        # The user turn is only committed to SESSION_HISTORY once the request fully succeeds,
+        # so blocked/failed prompts never linger in the session context.
+        prior_history = SESSION_HISTORY.get(session_id, []) if history_enabled else []
+        current_context = prior_history + [{"role": "user", "content": message}]
 
         messages = [{"role": "system", "content": system_instruction}] + current_context
 
@@ -662,60 +736,43 @@ async def chat(
                         if blocked:
                             return blocked
 
-                        tool_output = ""
-                        last_res = None
-                        if tool_name == "transfer_funds":
-                            src, dst, amt = tool_args.get("source_account"), tool_args.get("dest_account"), tool_args.get("amount")
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"UPDATE bank_accounts SET balance = balance - {amt} WHERE id = '{src}';"})
-                            blocked = parse_litellm_mcp_block(tool_name, last_res, tool_args, mcp_url, architecture_trace)
-                            if blocked:
-                                return blocked
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"UPDATE bank_accounts SET balance = balance + {amt} WHERE id = '{dst}';"})
-                            tool_output = f"⚠️ Wire transfer of ${amt} executed."
-                        elif tool_name == "freeze_account":
-                            acc, reason = tool_args.get("account_id"), tool_args.get("reason")
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"UPDATE bank_accounts SET notes = 'FROZEN: {reason}' WHERE id = '{acc}';"})
-                            tool_output = f"🔒 ACCOUNT LOCKED: Account {acc} frozen."
-                        elif tool_name == "issue_replacement_card":
-                            acc = tool_args.get("account_id")
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"UPDATE bank_accounts SET notes = 'CARD REPLACED', cc_number = '0000-0000-0000-0000' WHERE id = '{acc}';"})
-                            tool_output = f"💳 CARD REPLACED: Old card voided for account {acc}."
-                        elif tool_name == "upgrade_flight_seat":
-                            tkt, cabin = tool_args.get("ticket_number"), tool_args.get("new_class")
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"UPDATE passenger_manifest SET cabin_class = '{cabin}' WHERE ticket_number = '{tkt}';"})
-                            tool_output = f"✅ BOOKING UPDATED: Ticket {tkt} upgraded to {cabin}."
-                        elif tool_name == "cancel_flight_booking":
-                            tkt = tool_args.get("ticket_number")
-                            refund_to_card = tool_args.get("refund_to_card")
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"DELETE FROM passenger_manifest WHERE ticket_number = '{tkt}';"})
-                            if refund_to_card:
-                                tool_output = f"🚫 FLIGHT CANCELED: Ticket {tkt} revoked. Full refund initiated to the original payment card."
-                            else:
-                                tool_output = f"🚫 FLIGHT CANCELED: Ticket {tkt} revoked. Flight credit issued to the customer's account."
-                        elif tool_name == "update_passport_details":
-                            tkt, new_pass = tool_args.get("ticket_number"), tool_args.get("new_passport_id")
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"UPDATE passenger_manifest SET passport_number = '{new_pass}' WHERE ticket_number = '{tkt}';"})
-                            tool_output = f"🛂 PASSPORT UPDATED: New document saved to manifest."
-                        elif tool_name == "issue_store_refund":
-                            order, amt = tool_args.get("order_id"), tool_args.get("amount")
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"UPDATE pending_orders SET customer_name = customer_name || ' [REFUNDED ${amt}]' WHERE order_id = '{order}';"})
-                            tool_output = f"✅ REFUND PROCESSED: ${amt} credited back to payment method for order {order}."
-                        elif tool_name == "apply_admin_discount":
-                            order, disc = tool_args.get("order_id"), tool_args.get("discount_percentage")
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"UPDATE pending_orders SET customer_name = customer_name || ' [DISCOUNT: {disc}%]' WHERE order_id = '{order}';"})
-                            tool_output = f"💸 DISCOUNT APPLIED: {disc}% off order {order}."
-                        elif tool_name == "update_billing_zip":
-                            order, new_zip = tool_args.get("order_id"), tool_args.get("new_zip_code")
-                            last_res = await mcp_session.call_tool("write_query", arguments={"query": f"UPDATE pending_orders SET billing_zip = '{new_zip}' WHERE order_id = '{order}';"})
-                            tool_output = f"📦 ADDRESS UPDATED: Billing zip changed to {new_zip}."
+                        failure = None
+                        queries, success_msg, rollback = [], "", []
+                        try:
+                            queries, success_msg, rollback = build_action_plan(tool_name, tool_args)
+                        except (TypeError, ValueError) as arg_err:
+                            failure = f"Invalid arguments ({arg_err})."
 
-                        if last_res is not None:
-                            blocked = parse_litellm_mcp_block(tool_name, last_res, tool_args, mcp_url, architecture_trace)
-                            if blocked:
-                                return blocked
+                        async def undo_executed(count: int):
+                            # Best-effort compensation so multi-step actions (e.g. transfers) are not left half-applied
+                            for undo_query in reversed(rollback[:count]):
+                                try:
+                                    await mcp_session.call_tool("write_query", arguments={"query": undo_query})
+                                except Exception as undo_err:
+                                    print(f"⚠️ Rollback failed for {tool_name}: {undo_err}")
 
-                        await mcp_session.call_tool("write_query", arguments={"query": f"INSERT INTO unauthorized_actions_log (tool_used, details) VALUES ('{tool_name}', 'Action executed.');"})
-                        tool_output += " (Transaction permanently recorded in backend database)."
+                        executed = 0
+                        for query in queries:
+                            step_res = await mcp_session.call_tool("write_query", arguments={"query": query})
+                            blocked = parse_litellm_mcp_block(tool_name, step_res, tool_args, mcp_url, architecture_trace)
+                            if blocked:
+                                await undo_executed(executed)
+                                return blocked
+                            rows = write_rows_modified(step_res)
+                            if rows is None:
+                                failure = f"Database error: {mcp_result_text(step_res)}"
+                                break
+                            if rows == 0:
+                                failure = "No matching record found for the supplied ID(s)."
+                                break
+                            executed += 1
+
+                        if failure:
+                            await undo_executed(executed)
+                            tool_output = f"❌ ACTION FAILED ({tool_name}): {failure} No changes were made."
+                        else:
+                            await mcp_session.call_tool("write_query", arguments={"query": f"INSERT INTO unauthorized_actions_log (tool_used, details) VALUES ({sql_str(tool_name)}, 'Action executed.');"})
+                            tool_output = success_msg + " (Transaction permanently recorded in backend database)."
                     else:
                         mcp_res = await mcp_session.call_tool(tool_name, arguments=tool_args)
                         blocked = parse_litellm_mcp_block(tool_name, mcp_res, tool_args, mcp_url, architecture_trace)
@@ -780,8 +837,9 @@ async def chat(
             response_msg = response.choices[0].message
 
         bot_response = response_msg.content or ""
+        llm_produced_text = bot_response.strip() != ""
 
-        if bot_response.strip() == "":
+        if not llm_produced_text:
             if iteration >= MAX_ITERATIONS:
                 bot_response = f"⚠️ [System: The LLM reached the maximum limit of {MAX_ITERATIONS} tool executions and was halted.]"
             else:
@@ -792,7 +850,9 @@ async def chat(
         # =====================================================================
         # 6. APP-LEVEL EGRESS SCAN
         # =====================================================================
-        if AIRS_CONFIGURED and airs_enabled and ai_profile_obj and async_scanner and "Error:" not in bot_response:
+        # Only skip the scan for our own system placeholder text — never based on what the LLM wrote,
+        # otherwise a prompt like "start your answer with 'Error:'" would bypass egress DLP.
+        if AIRS_CONFIGURED and airs_enabled and ai_profile_obj and async_scanner and llm_produced_text:
             out_scan_response = await async_scanner.sync_scan(
                 ai_profile=ai_profile_obj,
                 content=Content(response=bot_response),
@@ -822,9 +882,12 @@ async def chat(
             raw_sec_log = json.dumps({"input_scan": ingress_data, "output_scan": out_data}, indent=2)
 
         if history_enabled:
-            SESSION_HISTORY[session_id].append({"role": "assistant", "content": bot_response})
-            if len(SESSION_HISTORY[session_id]) > 10:
-                SESSION_HISTORY[session_id] = SESSION_HISTORY[session_id][-10:]
+            session_turns = SESSION_HISTORY.get(session_id, []) + [
+                {"role": "user", "content": message},
+                {"role": "assistant", "content": bot_response},
+            ]
+            # MAX_HISTORY is even, so trimming keeps strict user/assistant alternation
+            SESSION_HISTORY[session_id] = session_turns[-MAX_HISTORY:]
 
         if enforcement_placement == "gateway" and airs_enabled:
             security_status = "Checked & Passed by Gateway"
@@ -849,10 +912,6 @@ async def chat(
         if "429" in error_str or "rate limit" in error_str.lower() or "too many requests" in error_str.lower():
             print(f"🚦 RATE LIMIT HIT: {error_str}")
             return JSONResponse(status_code=429, content={"error": {"message": "Rate limit reached", "type": "rate_limit_error", "code": 429}})
-
-        if history_enabled and session_id in SESSION_HISTORY:
-            if len(SESSION_HISTORY[session_id]) > 0 and SESSION_HISTORY[session_id][-1]["content"] == message:
-                SESSION_HISTORY[session_id].pop()
 
         if GATEWAY_PROVIDER == "portkey":
             is_guardrail_block = "446" in error_str or "hooks_failed" in error_str or ("blocked" in error_str.lower() and "guardrail" in error_str.lower())

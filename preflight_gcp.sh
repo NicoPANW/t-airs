@@ -87,11 +87,19 @@ if command -v gcloud &> /dev/null && [ -n "$TF_VAR_gcp_project_id" ] && [ -n "$T
         echo "   (Hint: If you typed 'us-central1-a', that is a Zone. Drop the '-a' and just use 'us-central1')."
         FAILED=1
     else
-        TARGET_ZONE="${TF_VAR_gcp_region}-a"
-        VALID_ZONE=$(gcloud compute zones list --filter="name=($TARGET_ZONE)" --format="value(name)" --project="$TF_VAR_gcp_project_id" 2>/dev/null)
+        # Mirrors terraform/gcp/main.tf: TF_VAR_gcp_zone override, else <region>-a, else first zone alphabetically
+        REGION_ZONES=$(gcloud compute zones list --filter="name~^${TF_VAR_gcp_region}-" --format="value(name)" --project="$TF_VAR_gcp_project_id" 2>/dev/null | sort)
 
-        if [ -z "$VALID_ZONE" ]; then
-            echo "❌ ERROR: The zone '$TARGET_ZONE' does not exist physically in Google Cloud."
+        if [ -n "$TF_VAR_gcp_zone" ]; then
+            TARGET_ZONE="$TF_VAR_gcp_zone"
+        elif echo "$REGION_ZONES" | grep -qx "${TF_VAR_gcp_region}-a"; then
+            TARGET_ZONE="${TF_VAR_gcp_region}-a"
+        else
+            TARGET_ZONE=$(echo "$REGION_ZONES" | head -n 1)
+        fi
+
+        if [ -z "$TARGET_ZONE" ] || ! echo "$REGION_ZONES" | grep -qx "$TARGET_ZONE"; then
+            echo "❌ ERROR: No usable zone '${TARGET_ZONE:-<none>}' found in region '$TF_VAR_gcp_region'."
             FAILED=1
         else
             echo "✅ Region ($TF_VAR_gcp_region) and Target Zone ($TARGET_ZONE) verified."

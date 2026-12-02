@@ -180,13 +180,6 @@ resource "aws_security_group" "restricted_airs" {
   }
 
   ingress {
-    from_port   = 11434
-    to_port     = 11434
-    protocol    = "tcp"
-    cidr_blocks = local.allowed_ingress
-  }
-
-  ingress {
     from_port   = 22
     to_port     = 22
     protocol    = "tcp"
@@ -248,7 +241,9 @@ resource "aws_instance" "t_airs_mcp" {
   subnet_id              = aws_subnet.main.id
   vpc_security_group_ids = [aws_security_group.mcp_sg.id]
   user_data              = local.mcp_userdata
-  tags                   = { Name = "t-airs-mcp-${local.env}" }
+  # user_data only runs on first boot, so changed variables require a fresh instance to take effect
+  user_data_replace_on_change = true
+  tags                        = { Name = "t-airs-mcp-${local.env}" }
 }
 
 resource "aws_eip_association" "mcp_eip_assoc" {
@@ -273,7 +268,9 @@ resource "aws_instance" "t_airs_node" {
   subnet_id              = aws_subnet.main.id
   vpc_security_group_ids = [aws_security_group.restricted_airs.id]
   user_data              = local.app_userdata
-  tags                   = { Name = "t-airs-node-${local.env}" }
+  # user_data only runs on first boot, so changed variables require a fresh instance to take effect
+  user_data_replace_on_change = true
+  tags                        = { Name = "t-airs-node-${local.env}" }
 }
 
 resource "aws_eip_association" "app_eip_assoc" {

@@ -13,6 +13,18 @@ if [ -z "$MCP_PORT" ]; then
     MCP_PORT="8080"
 fi
 
+# GCP re-runs metadata startup scripts on EVERY boot (AWS user_data runs once).
+# Without this guard a reboot would re-clone, reinstall, and re-seed (wipe) the MCP database.
+BOOTSTRAP_MARKER="/var/lib/t-airs/.bootstrapped"
+if [ -f "$BOOTSTRAP_MARKER" ]; then
+    echo "T-AIRS already bootstrapped ($BOOTSTRAP_MARKER exists). Skipping startup script."
+    exit 0
+fi
+mark_bootstrapped() {
+    mkdir -p "$(dirname "$BOOTSTRAP_MARKER")"
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$BOOTSTRAP_MARKER"
+}
+
 echo "Setting custom hostname for ${target_cloud} ($NODE_ROLE)..."
 hostnamectl set-hostname "t-airs-$NODE_ROLE-${target_cloud}-${env}"
 
@@ -85,6 +97,7 @@ EOF
     systemctl daemon-reload
     systemctl enable t-airs-mcp
     systemctl start t-airs-mcp
+    mark_bootstrapped
     echo "✅ Remote MCP Server VM setup complete!"
     exit 0
 fi
@@ -256,12 +269,13 @@ Environment="PORTKEY_MCP_SLUG=${portkey_mcp_slug}"
 Environment="MCP_GATEWAY_URL=${mcp_gateway_url}"
 Environment="MCP_AUTH_TOKEN=${mcp_auth_token}"
 Environment="APP_ENV=${env}"
+Environment="MODEL_IDS=${bedrock_model_ids}"
 
 WorkingDirectory=/opt/t-airs/src
 
 ExecStartPre=/bin/bash -c 'if [ "${gateway_provider}" == "litellm" ]; then until curl -s -f http://127.0.0.1:4000/health/readiness > /dev/null; do echo "Waiting for local LiteLLM AI Gateway..."; sleep 2; done; fi'
 
-ExecStart=/opt/t-airs/venv/bin/python3 main.py --airs-key ${airs_key} --airs-profile ${airs_profile} --gateway-url http://127.0.0.1:4000 --gateway-provider ${gateway_provider} --portkey-slug "${portkey_slug}" --portkey-mcp-slug "${portkey_mcp_slug}"
+ExecStart=/opt/t-airs/venv/bin/python3 main.py --airs-key "${airs_key}" --airs-profile "${airs_profile}" --gateway-url http://127.0.0.1:4000 --gateway-provider "${gateway_provider}" --portkey-slug "${portkey_slug}" --portkey-mcp-slug "${portkey_mcp_slug}"
 Restart=always
 User=root
 
@@ -272,3 +286,4 @@ EOF
 systemctl daemon-reload
 systemctl enable t-airs
 systemctl start t-airs
+mark_bootstrapped
