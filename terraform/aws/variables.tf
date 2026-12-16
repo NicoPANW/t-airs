@@ -29,6 +29,17 @@ variable "airs_profile" {
   default     = "default"
 }
 
+variable "airs_region" {
+  description = "Prisma AIRS AI Runtime API region of your API key: us, de, in, sg, nl, jp, gb, frmod, au (see terraform/airs_regions.json)"
+  type        = string
+  default     = "us"
+
+  validation {
+    condition     = contains(keys(jsondecode(file("${path.module}/../airs_regions.json"))), var.airs_region)
+    error_message = "airs_region must be one of the keys in terraform/airs_regions.json (us, de, in, sg, nl, jp, gb, frmod, au)."
+  }
+}
+
 # ==========================================
 # AWS-SPECIFIC VARIABLES
 # t-airs/terraform/aws/variables.tf

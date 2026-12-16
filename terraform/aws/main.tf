@@ -53,6 +53,9 @@ locals {
 
   effective_mcp_token = var.mcp_auth_token != "" ? var.mcp_auth_token : random_password.mcp_token.result
 
+  # Regional Prisma AIRS AI Runtime API endpoint (single source of truth: terraform/airs_regions.json)
+  airs_api_endpoint = jsondecode(file("${path.module}/../airs_regions.json"))[var.airs_region]
+
   app_public_ip = var.static_ip != "" ? data.aws_eip.app_eip[0].public_ip : aws_instance.t_airs_node.public_ip
   mcp_public_ip = var.mcp_static_ip != "" ? data.aws_eip.mcp_eip[0].public_ip : aws_instance.t_airs_mcp.public_ip
 
@@ -61,6 +64,7 @@ locals {
     node_role         = "mcp"
     airs_key          = ""
     airs_profile      = ""
+    airs_api_endpoint = ""
     gcp_project       = ""
     gcp_region        = ""
     env               = local.env
@@ -82,6 +86,7 @@ locals {
     node_role         = "app"
     airs_key          = var.airs_key
     airs_profile      = var.airs_profile
+    airs_api_endpoint = local.airs_api_endpoint
     gcp_project       = ""
     gcp_region        = ""
     env               = local.env

@@ -1,0 +1,11 @@
+{
+  "us": "https://service.api.aisecurity.paloaltonetworks.com",
+  "de": "https://service-de.api.aisecurity.paloaltonetworks.com",
+  "in": "https://service-in.api.aisecurity.paloaltonetworks.com",
+  "sg": "https://service-sg.api.aisecurity.paloaltonetworks.com",
+  "nl": "https://service-nl.api.aisecurity.paloaltonetworks.com",
+  "jp": "https://service-jp.api.aisecurity.paloaltonetworks.com",
+  "gb": "https://service-gb.api.aisecurity.paloaltonetworks.com",
+  "frmod": "https://service-frmod.api.aisecurity.paloaltonetworks.com",
+  "au": "https://service-au.api.aisecurity.paloaltonetworks.com"
+}

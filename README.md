@@ -133,6 +133,9 @@ export TF_VAR_gcp_region="us-central1"
 export TF_VAR_gateway_provider="portkey"
 export TF_VAR_airs_key="your_prisma_airs_api_key_here"
 export TF_VAR_airs_profile="Your-Profile-Name"
+# Region of your Prisma AIRS AI Runtime API key (default "us"):
+# us | de (Germany) | in | sg | nl | jp | gb (UK) | frmod (FedRAMP Moderate) | au (Melbourne)
+export TF_VAR_airs_region="us"
 export TF_VAR_portkey_api_key="your_prisma_airs_portkey_api_key_here"
 export TF_VAR_portkey_slug="your_prisma_airs_portkey_slug_here"
 export TF_VAR_portkey_mcp_slug="t-airs-sqlite"
@@ -152,6 +155,9 @@ export TF_VAR_aws_region="us-east-1"
 export TF_VAR_gateway_provider="portkey"
 export TF_VAR_airs_key="your_prisma_airs_api_key_here"
 export TF_VAR_airs_profile="Your-Profile-Name"
+# Region of your Prisma AIRS AI Runtime API key (default "us"):
+# us | de (Germany) | in | sg | nl | jp | gb (UK) | frmod (FedRAMP Moderate) | au (Melbourne)
+export TF_VAR_airs_region="us"
 export TF_VAR_portkey_api_key="your_prisma_airs_portkey_api_key_here"
 export TF_VAR_portkey_slug="your_prisma_airs_portkey_slug_here"
 export TF_VAR_portkey_mcp_slug="t-airs-sqlite"

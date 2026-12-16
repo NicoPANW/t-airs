@@ -52,11 +52,15 @@ locals {
 
   effective_mcp_token = var.mcp_auth_token != "" ? var.mcp_auth_token : random_password.mcp_token.result
 
+  # Regional Prisma AIRS AI Runtime API endpoint (single source of truth: terraform/airs_regions.json)
+  airs_api_endpoint = jsondecode(file("${path.module}/../airs_regions.json"))[var.airs_region]
+
   # Bootstrap template for the dedicated Remote MCP Server VM
   mcp_userdata = templatefile("${path.module}/../scripts/bootstrap.sh", {
     node_role         = "mcp"
     airs_key          = ""
     airs_profile      = ""
+    airs_api_endpoint = ""
     gcp_project       = var.gcp_project_id
     gcp_region        = var.gcp_region
     env               = local.env
@@ -78,6 +82,7 @@ locals {
     node_role         = "app"
     airs_key          = var.airs_key
     airs_profile      = var.airs_profile
+    airs_api_endpoint = local.airs_api_endpoint
     gcp_project       = var.gcp_project_id
     gcp_region        = var.gcp_region
     env               = local.env

@@ -80,6 +80,7 @@ APP_ENV = os.getenv("APP_ENV", "dev")
 parser = argparse.ArgumentParser(description="T-AIRS")
 parser.add_argument("--airs-key", help="Prisma AIRS API Key", default=None)
 parser.add_argument("--airs-profile", help="Prisma AIRS Security Profile", default="default")
+parser.add_argument("--airs-api-endpoint", help="Regional Prisma AIRS AI Runtime API endpoint (default: SDK default, US)", default=os.getenv("AIRS_API_ENDPOINT", ""))
 parser.add_argument("--portkey-api-key", help="Portkey / Prisma AIRS AI Gateway API Key", default=os.getenv("PORTKEY_API_KEY"))
 parser.add_argument("--portkey-slug", help="Portkey LLM Slug (Saved Integration)", default=os.getenv("PORTKEY_SLUG"))
 parser.add_argument("--portkey-mcp-slug", help="Prisma AIRS AI Gateway MCP Server Slug", default=os.getenv("PORTKEY_MCP_SLUG", "t-airs-sqlite"))
@@ -92,6 +93,8 @@ args, _ = parser.parse_known_args()
 
 AIRS_KEY = args.airs_key
 AIRS_PROFILE_NAME = args.airs_profile
+# Empty -> let the SDK use PANW_AI_SEC_API_ENDPOINT or its built-in US default
+AIRS_API_ENDPOINT = (args.airs_api_endpoint or "").strip() or None
 GATEWAY_URL = args.gateway_url
 GATEWAY_PROVIDER = args.gateway_provider
 
@@ -788,9 +791,9 @@ async def lifespan(app: FastAPI):
     print("=" * 50, flush=True)
 
     if AIRS_KEY and AIRS_PROFILE_NAME:
-        print(f"Handshaking with Prisma AIRS App SDK: {AIRS_PROFILE_NAME}...", flush=True)
+        print(f"Handshaking with Prisma AIRS App SDK: {AIRS_PROFILE_NAME} @ {AIRS_API_ENDPOINT or 'SDK default endpoint (US)'}...", flush=True)
         try:
-            aisecurity.init(api_key=AIRS_KEY)
+            aisecurity.init(api_key=AIRS_KEY, api_endpoint=AIRS_API_ENDPOINT)
             ai_profile_obj = AiProfile(profile_name=AIRS_PROFILE_NAME)
             async_scanner = Scanner()
             await async_scanner.sync_scan(ai_profile=ai_profile_obj, content=Content(prompt="healthcheck"))

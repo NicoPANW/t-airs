@@ -32,6 +32,51 @@ if [ -z "$TF_VAR_airs_profile" ]; then
     FAILED=1
 fi
 
+# --- PRISMA AIRS REGION & API KEY CHECK ---
+# Keys are regional: a key used against the wrong regional endpoint is rejected.
+AIRS_REGION="${TF_VAR_airs_region:-us}"
+AIRS_REGIONS_FILE="$REPO_ROOT/terraform/airs_regions.json"
+echo "🔍 Checking Prisma AIRS AI Runtime region ($AIRS_REGION)..."
+AIRS_API_ENDPOINT=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' "$AIRS_REGIONS_FILE" "$AIRS_REGION" 2>/dev/null)
+if [ -z "$AIRS_API_ENDPOINT" ]; then
+    VALID_REGIONS=$(python3 -c 'import json, sys; print(", ".join(json.load(open(sys.argv[1]))))' "$AIRS_REGIONS_FILE" 2>/dev/null)
+    echo "❌ ERROR: TF_VAR_airs_region='$AIRS_REGION' is not a known Prisma AIRS region (valid: ${VALID_REGIONS:-see terraform/airs_regions.json})."
+    FAILED=1
+elif [ -n "$TF_VAR_airs_key" ] && [ -n "$TF_VAR_airs_profile" ]; then
+    # One real sync scan proves key + region + profile together (counts as one AIRS API call)
+    AIRS_API_ENDPOINT="$AIRS_API_ENDPOINT" TF_VAR_airs_key="$TF_VAR_airs_key" TF_VAR_airs_profile="$TF_VAR_airs_profile" python3 - <<'PY'
+import json, os, sys, urllib.request, urllib.error
+endpoint, profile = os.environ["AIRS_API_ENDPOINT"], os.environ["TF_VAR_airs_profile"]
+body = json.dumps({
+    "tr_id": "t-airs-preflight",
+    "ai_profile": {"profile_name": profile},
+    "contents": [{"prompt": "T-AIRS preflight connectivity check"}],
+}).encode()
+req = urllib.request.Request(
+    f"{endpoint}/v1/scan/sync/request", data=body, method="POST",
+    headers={"x-pan-token": os.environ["TF_VAR_airs_key"], "Content-Type": "application/json", "Accept": "application/json"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=10) as response:
+        action = json.loads(response.read() or b"{}").get("action", "n/a")
+        print(f"✅ Prisma AIRS key and profile '{profile}' verified against {endpoint} (test scan action: {action}).")
+        sys.exit(0)
+except urllib.error.HTTPError as e:
+    detail = e.read().decode("utf-8", "replace")[:300]
+    if e.code in (401, 403):
+        print(f"❌ ERROR: Prisma AIRS rejected the API key at {endpoint} (HTTP {e.code}). The key may belong to another region: check TF_VAR_airs_region.")
+    else:
+        print(f"❌ ERROR: Prisma AIRS test scan failed at {endpoint} (HTTP {e.code}). Check the profile name '{profile}'. Details: {detail}")
+    sys.exit(1)
+except Exception as e:
+    print(f"❌ ERROR: Cannot reach Prisma AIRS at {endpoint}: {e}")
+    sys.exit(1)
+PY
+    if [ $? -ne 0 ]; then
+        FAILED=1
+    fi
+fi
+
 # --- 2. GCP ENV & API CHECKS ---
 if [ -z "$TF_VAR_gcp_project_id" ] || [ -z "$TF_VAR_gcp_region" ]; then
     echo "❌ ERROR: Missing GCP environment variables (TF_VAR_gcp_project_id or TF_VAR_gcp_region)."

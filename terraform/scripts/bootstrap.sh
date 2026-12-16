@@ -196,6 +196,7 @@ guardrails:
       default_on: false
       api_key: os.environ/AIRS_API_KEY
       profile_name: os.environ/AIRS_PROFILE
+      api_base: "${airs_api_endpoint}"
 
   - guardrail_name: "airs-egress-scan"
     litellm_params:
@@ -204,6 +205,7 @@ guardrails:
       default_on: false
       api_key: os.environ/AIRS_API_KEY
       profile_name: os.environ/AIRS_PROFILE
+      api_base: "${airs_api_endpoint}"
 
   - guardrail_name: "airs-mcp-pre-scan"
     litellm_params:
@@ -212,6 +214,7 @@ guardrails:
       default_on: true
       api_key: os.environ/AIRS_API_KEY
       profile_name: os.environ/AIRS_PROFILE
+      api_base: "${airs_api_endpoint}"
 
   - guardrail_name: "airs-mcp-post-scan"
     litellm_params:
@@ -220,6 +223,7 @@ guardrails:
       default_on: true
       api_key: os.environ/AIRS_API_KEY
       profile_name: os.environ/AIRS_PROFILE
+      api_base: "${airs_api_endpoint}"
 EOF
 fi
 
@@ -238,6 +242,7 @@ WorkingDirectory=/opt/t-airs/src
 Environment="PANW_PRISMA_AIRS_API_KEY=${airs_key}"
 Environment="AIRS_API_KEY=${airs_key}"
 Environment="AIRS_PROFILE=${airs_profile}"
+Environment="PANW_PRISMA_AIRS_API_BASE=${airs_api_endpoint}"
 Environment="LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY=true"
 ExecStart=/opt/t-airs/venv/bin/litellm --config litellm_config.yaml --port 4000
 Restart=always
@@ -270,6 +275,7 @@ Environment="MCP_GATEWAY_URL=${mcp_gateway_url}"
 Environment="MCP_AUTH_TOKEN=${mcp_auth_token}"
 Environment="APP_ENV=${env}"
 Environment="MODEL_IDS=${bedrock_model_ids}"
+Environment="AIRS_API_ENDPOINT=${airs_api_endpoint}"
 
 WorkingDirectory=/opt/t-airs/src
 
