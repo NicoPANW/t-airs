@@ -98,6 +98,36 @@ Below shows how to define the Prisma AIRS profile and API key.
 **6. Copy and save the API key, click done**
 <img width="1849" height="842" alt="Screenshot 2026-04-01 at 16 12 26" src="https://github.com/user-attachments/assets/554479ae-28c0-404d-b1fd-d4f2450d7b18" />
 
+**7. Note the region of your API key → `TF_VAR_airs_region`**
+
+Prisma AIRS API keys are **regional**: a key only works against the API endpoint of the region selected when the AI Runtime API intercept deployment profile was created. Calling another region's endpoint fails with `Invalid API Key or OAuth Token` (HTTP 403). The app and the LiteLLM guardrails use the endpoint selected by `TF_VAR_airs_region`:
+
+| `TF_VAR_airs_region` | Region | API endpoint |
+| :--- | :--- | :--- |
+| `us` *(default)* | United States | `https://service.api.aisecurity.paloaltonetworks.com` |
+| `de` | EU (Germany) | `https://service-de.api.aisecurity.paloaltonetworks.com` |
+| `nl` | Netherlands | `https://service-nl.api.aisecurity.paloaltonetworks.com` |
+| `gb` | United Kingdom | `https://service-gb.api.aisecurity.paloaltonetworks.com` |
+| `in` | India | `https://service-in.api.aisecurity.paloaltonetworks.com` |
+| `sg` | Singapore | `https://service-sg.api.aisecurity.paloaltonetworks.com` |
+| `jp` | Japan | `https://service-jp.api.aisecurity.paloaltonetworks.com` |
+| `au` | Australia (Melbourne) | `https://service-au.api.aisecurity.paloaltonetworks.com` |
+| `frmod` | FedRAMP Moderate | `https://service-frmod.api.aisecurity.paloaltonetworks.com` |
+
+> [!TIP]
+> Not sure which region your key belongs to? With `TF_VAR_airs_key` and `TF_VAR_airs_profile` exported, this tries every region (the key is never printed) — the one returning **HTTP 200** is yours:
+> ```bash
+> for r in us de nl gb in sg jp au frmod; do
+>   host=$([ "$r" = us ] && echo service || echo "service-$r")
+>   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -X POST \
+>     "https://$host.api.aisecurity.paloaltonetworks.com/v1/scan/sync/request" \
+>     -H @<(printf 'x-pan-token: %s\nContent-Type: application/json\n' "$TF_VAR_airs_key") \
+>     -d "{\"tr_id\":\"region-check\",\"ai_profile\":{\"profile_name\":\"$TF_VAR_airs_profile\"},\"contents\":[{\"prompt\":\"region check\"}]}")
+>   echo "$r: HTTP $code"
+> done
+> ```
+> The region codes and endpoints are defined once in [`terraform/airs_regions.json`](terraform/airs_regions.json). The preflight check (Step 3) verifies your key against the selected region before you deploy.
+
 ### 🤖 Portkey AI gateway specific prerequisites
 
 Below shows how to define the minimal config for Portkey to get the Slug and the API key.
@@ -133,7 +163,7 @@ export TF_VAR_gcp_region="us-central1"
 export TF_VAR_gateway_provider="portkey"
 export TF_VAR_airs_key="your_prisma_airs_api_key_here"
 export TF_VAR_airs_profile="Your-Profile-Name"
-# Region of your Prisma AIRS AI Runtime API key (default "us"):
+# Region of your Prisma AIRS AI Runtime API key (default "us") — see Prerequisites step 7:
 # us | de (Germany) | in | sg | nl | jp | gb (UK) | frmod (FedRAMP Moderate) | au (Melbourne)
 export TF_VAR_airs_region="us"
 export TF_VAR_portkey_api_key="your_prisma_airs_portkey_api_key_here"
@@ -155,7 +185,7 @@ export TF_VAR_aws_region="us-east-1"
 export TF_VAR_gateway_provider="portkey"
 export TF_VAR_airs_key="your_prisma_airs_api_key_here"
 export TF_VAR_airs_profile="Your-Profile-Name"
-# Region of your Prisma AIRS AI Runtime API key (default "us"):
+# Region of your Prisma AIRS AI Runtime API key (default "us") — see Prerequisites step 7:
 # us | de (Germany) | in | sg | nl | jp | gb (UK) | frmod (FedRAMP Moderate) | au (Melbourne)
 export TF_VAR_airs_region="us"
 export TF_VAR_portkey_api_key="your_prisma_airs_portkey_api_key_here"
@@ -363,6 +393,25 @@ Check the Google Guest Agent logs to verify how the startup script executed:
 sudo journalctl -u google-startup-scripts.service -n 50 -f
 curl -H "Metadata-Flavor: Google" [http://metadata.google.internal/computeMetadata/v1/instance/attributes/startup-script](http://metadata.google.internal/computeMetadata/v1/instance/attributes/startup-script)
 ```
+
+---
+
+### Step 6: Prisma AIRS shows `Invalid API Key or OAuth Token`
+The App SDK handshake failed: the API key is not valid **for the regional endpoint in use** (see Prerequisites step 7). On the App VM, check which endpoint the app called:
+
+```bash
+sudo journalctl -u t-airs -b --no-pager | grep -E "Handshaking with Prisma AIRS|AIRS (SDK ONLINE|FAILED)"
+```
+
+If the endpoint is not your key's region, set the right code and re-apply (only the App VM is rebuilt):
+
+```bash
+export TF_VAR_airs_region="nl"   # your key's region
+./preflight_gcp.sh               # or ./preflight_aws.sh — must show ✅ for the Prisma AIRS key check
+cd terraform/gcp && terraform apply -auto-approve
+```
+
+If **no** region accepts the key (the region-check loop in step 7 returns 403 everywhere), the key itself is wrong: copy it again from Strata Cloud Manager and re-export `TF_VAR_airs_key`.
 
 ---
 
